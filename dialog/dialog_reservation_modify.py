@@ -28,6 +28,7 @@ class DialogReservationModify(QtWidgets.QDialog):
         self.system_settings = args[1]
         self.reserve_key = args[2]
         self.patient_key = self._get_patient_key()
+        self.no_reservation_time = self.system_settings.field("預約班表不顯示時間")
 
         self.ui = None
         self._set_ui()
@@ -50,6 +51,11 @@ class DialogReservationModify(QtWidgets.QDialog):
         self.ui.buttonBox.button(QtWidgets.QDialogButtonBox.Ok).setText("確定")
         self.ui.buttonBox.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
         self._set_combo_box()
+
+        # 班表不顯示時間 (時間全部 00:00) -> 隱藏時間欄, 只用預約號碼選擇
+        if self.no_reservation_time == "Y":
+            self.ui.label_reserve_time.setVisible(False)
+            self.ui.comboBox_time.setVisible(False)
 
     def _get_patient_key(self):
         sql = f"SELECT PatientKey FROM reserve WHERE ReserveKey = {self.reserve_key}"
@@ -122,7 +128,7 @@ class DialogReservationModify(QtWidgets.QDialog):
         patient_key = self.ui.lineEdit_patient_key.text()
         reserve_date = self.ui.dateEdit_reserve_date.date().toString("yyyy-MM-dd")
         period = self.ui.comboBox_period.currentText()
-        time = self.ui.comboBox_time.currentText() + ":00"
+        time = self._get_reserve_time() + ":00"
         reserve_no = self.ui.comboBox_reserve_no.currentText()
         doctor = self.ui.comboBox_doctor.currentText()
         room = self.ui.spinBox_room.value()
@@ -235,10 +241,25 @@ class DialogReservationModify(QtWidgets.QDialog):
             self.ui.comboBox_source.setEnabled(True)
 
         self._set_available_reservation_dict()
-        reserve_time = row["ReserveDate"].strftime("%H:%M")
-        index = self.ui.comboBox_time.findText(reserve_time)
-        if index >= 0:
-            self.ui.comboBox_time.setCurrentIndex(index)
+        if self.no_reservation_time == "Y":
+            # 時間都是 00:00, 用時間反查號碼會抓錯, 直接定位原本的預約號碼
+            reserve_no = string_utils.xstr(row["ReserveNo"])
+            index = self.ui.comboBox_reserve_no.findText(reserve_no)
+            if index >= 0:
+                self.ui.comboBox_reserve_no.setCurrentIndex(index)
+        else:
+            reserve_time = row["ReserveDate"].strftime("%H:%M")
+            index = self.ui.comboBox_time.findText(reserve_time)
+            if index >= 0:
+                self.ui.comboBox_time.setCurrentIndex(index)
+
+    # 取得預約時間: 不顯示時間時以預約號碼對應的班表時間為準
+    def _get_reserve_time(self):
+        if self.no_reservation_time == "Y":
+            reserve_no = self.ui.comboBox_reserve_no.currentText()
+            return self.number_dict.get(reserve_no, "00:00")
+
+        return self.ui.comboBox_time.currentText()
 
     def _is_reservation_exists(self, reservation_date, reserve_no):
         doctor = self.ui.comboBox_doctor.currentText()
@@ -264,14 +285,20 @@ class DialogReservationModify(QtWidgets.QDialog):
         period = self.ui.comboBox_period.currentText()
         weekday_name = self._get_week_day_name()
 
+        # 不顯示時間的診所, 班表時間全部 00:00, GROUP BY Time 會只剩一筆
+        if self.no_reservation_time == "Y":
+            group_by = "ReserveNo"
+        else:
+            group_by = "Time"
+
         sql = f'''
             SELECT * FROM reservation_table
             WHERE
                 (Doctor="{doctor}") AND
                 (Period = "{period}") AND
                 (Weekday = "{weekday_name}")
-            GROUP BY Time
-            ORDER BY Time
+            GROUP BY {group_by}
+            ORDER BY Time, ReserveNo
         '''
         rows = self.database.select_record(sql)
         if len(rows) <= 0:
@@ -331,7 +358,12 @@ class DialogReservationModify(QtWidgets.QDialog):
         )
         ui_utils.set_combo_box(self.ui.comboBox_reserve_no, sorted_numbers)
 
-        if self.ui.comboBox_time.count() <= 0:
+        if self.no_reservation_time == "Y":
+            check_combo_box = self.ui.comboBox_reserve_no
+        else:
+            check_combo_box = self.ui.comboBox_time
+
+        if check_combo_box.count() <= 0:
             self.ui.buttonBox.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(False)
         else:
             self.ui.buttonBox.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(True)
@@ -343,7 +375,7 @@ class DialogReservationModify(QtWidgets.QDialog):
         self.ui.comboBox_time.blockSignals(True)
         reserve_no = self.ui.comboBox_reserve_no.currentText()
         if reserve_no in ["", None]:
-            self.ui.comboBox_reserve_no.blockSignals(False)
+            self.ui.comboBox_time.blockSignals(False)
             return
 
         try:

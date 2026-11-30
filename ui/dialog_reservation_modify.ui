@@ -122,7 +122,7 @@
        </widget>
       </item>
       <item row="2" column="2">
-       <widget class="QLabel" name="label">
+       <widget class="QLabel" name="label_reserve_time">
         <property name="text">
          <string>預約時間</string>
         </property>

@@ -242,8 +242,13 @@ class PrintReceiptSelfForm24:
         clinic_id = self.system_settings.field("院所代號")
         clinic_telephone = self.system_settings.field("院所電話")
         clinic_address = self.system_settings.field("院所地址")
+        title = "醫療費用收據"
         receipt_title_image = printer_utils.get_title_image(
-            clinic_name, clinic_id, clinic_telephone, clinic_address
+            clinic_name,
+            clinic_id,
+            clinic_telephone,
+            clinic_address,
+            title=title,
         )
 
         blank_line = printer_utils.get_blank_line(self.system_settings)

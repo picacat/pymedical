@@ -44,6 +44,22 @@ NURSE_DIAG_CODES = {
     "A53",
 }
 
+# 醫令執行時間 p14/p15: 預設一律填實際時間 (看診時間 / 治療時間)
+# 健保局若說某個醫令不必填時間, 把醫令代碼加進來, 該醫令就退回 0000
+ZERO_TIME_ORDER_CODES = set(
+    # 例: "A21", "A31", "A32", "R005", "W00V",
+)
+# 藥品 p4 是每味藥的健保碼, 不適合逐一列入上面的清單, 另外用旗標控制
+ZERO_TIME_MEDICINE = True
+
+# 醫令執行時間-迄 = 執行時間-起 + 時長 (分鐘)
+# 沒列在 ORDER_DURATION 的醫令一律用 DEFAULT_ORDER_DURATION
+# (針傷處置另有「治療開始/治療結束」或 +20 分鐘的邏輯, 不走這裡)
+DEFAULT_ORDER_DURATION = 20
+ORDER_DURATION = {
+    # 例: "A01": 10, "A21": 5, "A31": 5,
+}
+
 
 # 健保申報格式xml 2023.10.31
 class InsApplyXML(QtWidgets.QMainWindow):
@@ -637,6 +653,113 @@ class InsApplyXML(QtWidgets.QMainWindow):
 
         return diag_code
 
+    # ==================================================================
+    # 醫令執行時間 p14 / p15 (YYYMMDDHHMM)
+    # ==================================================================
+    @staticmethod
+    def _case_datetime(case_row):
+        """看診時間: DoctorDate 優先, 沒有才用 CaseDate (掛號時間)."""
+        if case_row is None:
+            return None
+
+        for field in ("DoctorDate", "CaseDate"):
+            try:
+                value = case_row[field]
+            except (KeyError, IndexError, TypeError):
+                continue
+
+            if isinstance(value, datetime.datetime):
+                return value
+
+        return None
+
+    def _case_time(self, case_row):
+        """看診時間 HHMM, 真的取不到才回傳 0000."""
+        value = self._case_datetime(case_row)
+        if value is None:
+            return "0000"
+
+        return value.strftime("%H%M")
+
+    @staticmethod
+    def _to_date(value):
+        if isinstance(value, datetime.datetime):
+            return value.date()
+
+        return value
+
+    @staticmethod
+    def _is_zero_time(ins_code):
+        """醫令是否列在 ZERO_TIME_ORDER_CODES (維持 0000)."""
+        return string_utils.xstr(ins_code) in ZERO_TIME_ORDER_CODES
+
+    def _set_order_time(
+        self,
+        pdata,
+        case_row,
+        ins_code,
+        days=1,
+        case_date=None,
+        order_time=None,
+        zero_time=None,
+    ):
+        """
+        寫入 p14 執行時間-起 / p15 執行時間-迄
+        ins_code:   醫令代碼, 用來比對 ZERO_TIME_ORDER_CODES
+        days:       給藥日數, 迄日 = 起日 + days - 1 (<=1 表示當日)
+        case_date:  日期來源, 預設 case_row["CaseDate"]
+        order_time: 指定時間 HHMM, 預設為看診時間
+        zero_time:  強制 0000 (None 表示依 ZERO_TIME_ORDER_CODES 判斷)
+        """
+        if case_date is None:
+            case_date = case_row["CaseDate"]
+
+        if zero_time is None:
+            zero_time = self._is_zero_time(ins_code)
+
+        if zero_time:
+            order_time = "0000"
+        elif order_time is None:
+            order_time = self._case_time(case_row)
+
+        start_text, end_text = self._order_period(case_date, order_time, ins_code, days)
+
+        p14 = ET.SubElement(pdata, "p14")
+        p14.text = start_text
+        p15 = ET.SubElement(pdata, "p15")
+        p15.text = end_text
+
+    def _order_period(self, case_date, order_time, ins_code, days=1):
+        """
+        回傳 (p14, p15) 字串, 格式 YYYMMDDHHMM
+        起 = case_date 當天的 order_time
+        迄 = 起 + (days - 1) 天 + 醫令時長; 跨午夜自動進位到隔天
+        order_time 為 0000 (取不到時間或列入 ZERO_TIME) 時不加時長, 起迄都是 0000
+        """
+        start_day = self._to_date(case_date)
+        extra_days = max(days, 1) - 1
+
+        if order_time == "0000":
+            end_day = start_day + datetime.timedelta(days=extra_days)
+            return (
+                f"{date_utils.west_date_to_nhi_date(start_day)}0000",
+                f"{date_utils.west_date_to_nhi_date(end_day)}0000",
+            )
+
+        start = datetime.datetime.combine(
+            start_day,
+            datetime.time(int(order_time[:2]), int(order_time[2:4])),
+        )
+        minutes = ORDER_DURATION.get(
+            string_utils.xstr(ins_code), DEFAULT_ORDER_DURATION
+        )
+        end = start + datetime.timedelta(days=extra_days, minutes=minutes)
+
+        return (
+            f"{date_utils.west_date_to_nhi_date(start.date())}{start.strftime('%H%M')}",
+            f"{date_utils.west_date_to_nhi_date(end.date())}{end.strftime('%H%M')}",
+        )
+
     # prescript_utils.get_treat_time 的快取版
     def _treat_time(self, case_key, case_row, field_value):
         for row in self._prescript_rows(case_key):
@@ -652,20 +775,15 @@ class InsApplyXML(QtWidgets.QMainWindow):
 
             return treat_time
 
-        treat_time = "0000"  # 處方內找不到治療時間, 改由 DoctorDate 推算
-        if case_row is None:
-            return treat_time
+        # 處方內找不到治療時間, 改由看診時間推算 (DoctorDate, 沒有則 CaseDate)
+        base_time = self._case_datetime(case_row)
+        if base_time is None:
+            return "0000"
 
-        try:
-            if "治療開始" in field_value:
-                treat_time = case_row["DoctorDate"].strftime("%H%M")
-            else:
-                treat_time = case_row["DoctorDate"] + datetime.timedelta(minutes=20)
-                treat_time = treat_time.strftime("%H%M")
-        except Exception:
-            treat_time = "0000"
+        if "治療開始" in field_value:
+            return base_time.strftime("%H%M")
 
-        return treat_time
+        return (base_time + datetime.timedelta(minutes=20)).strftime("%H%M")
 
     # prescript_utils.get_treat_position_code 的快取版
     def _treat_position_code(self, case_key, field_value):
@@ -1193,9 +1311,9 @@ class InsApplyXML(QtWidgets.QMainWindow):
             identifier = self._identifier(case_row)
 
             if course == 1:  # 設定診察費
-                self._set_diagnosis(dbody, row, identifier)
+                self._set_diagnosis(dbody, row, case_row, identifier)
                 if string_utils.xstr(row["Visit"]) == "初診照護":
-                    self._set_first_visit(dbody, row, identifier)
+                    self._set_first_visit(dbody, row, case_row, identifier)
 
             case_type = string_utils.xstr(row["CaseType"])
             if (
@@ -1216,7 +1334,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
                     and string_utils.xstr(case_row["Treatment"])
                     in nhi_utils.MASSAGE_TREAT
                 ):
-                    self._set_child_extra_massage_fee(dbody, row, identifier)
+                    self._set_child_extra_massage_fee(dbody, row, case_row, identifier)
             except Exception:
                 pass
 
@@ -1266,7 +1384,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
                     dbody, row, case_row, prescript_rows, case_key, course, identifier
                 )
 
-    def _set_diagnosis(self, dbody, row, identifier):
+    def _set_diagnosis(self, dbody, row, case_row, identifier):
         diag_code = string_utils.xstr(row["DiagCode"])
         unit_price = number_utils.get_integer(
             self._ins_fee(diag_code, case_date=row["CaseDate"])
@@ -1306,11 +1424,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        case_date = date_utils.west_date_to_nhi_date(row["CaseDate"])  # 中醫時間補0000
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}0000"
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}0000"
+        self._set_order_time(pdata, case_row, diag_code, case_date=row["CaseDate"])
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1323,7 +1437,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
             p26.text = identifier
 
     # 診察費以外的單一醫令 pdata (初診照護 A90 / 兒童傷科加計 E90)
-    def _set_single_order(self, dbody, row, ins_code, identifier):
+    def _set_single_order(self, dbody, row, case_row, ins_code, identifier):
         pdata = ET.SubElement(dbody, "pdata")
         self.sequence += 1
 
@@ -1349,11 +1463,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        case_date = date_utils.west_date_to_nhi_date(row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}0000"
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}0000"
+        self._set_order_time(pdata, case_row, ins_code, case_date=row["CaseDate"])
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1365,11 +1475,11 @@ class InsApplyXML(QtWidgets.QMainWindow):
             p26 = ET.SubElement(pdata, "p26")
             p26.text = identifier
 
-    def _set_first_visit(self, dbody, row, identifier):
-        self._set_single_order(dbody, row, "A90", identifier)
+    def _set_first_visit(self, dbody, row, case_row, identifier):
+        self._set_single_order(dbody, row, case_row, "A90", identifier)
 
-    def _set_child_extra_massage_fee(self, dbody, row, identifier):
-        self._set_single_order(dbody, row, "E90", identifier)
+    def _set_child_extra_massage_fee(self, dbody, row, case_row, identifier):
+        self._set_single_order(dbody, row, case_row, "E90", identifier)
 
     def _set_integrate_care(self, dbody, row, case_row, identifier):
         pdata = ET.SubElement(dbody, "pdata")
@@ -1401,11 +1511,20 @@ class InsApplyXML(QtWidgets.QMainWindow):
         case_date = date_utils.west_date_to_nhi_date(row["CaseDate"])
         # 診療及衛教時間在 cases.Symptom 內, case_row 已在手上, 不必再查資料庫
         start_time, end_time = self._integrate_case_time(case_row)
+        if self._is_zero_time(ins_code):
+            start_text = end_text = f"{case_date}0000"
+        elif start_time == "0000" and end_time == "0000":  # Symptom 內沒寫診療時間
+            start_text, end_text = self._order_period(
+                row["CaseDate"], self._case_time(case_row), ins_code
+            )
+        else:
+            start_text = f"{case_date}{start_time}"
+            end_text = f"{case_date}{end_time}"
 
         p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}{start_time}"
+        p14.text = start_text
         p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}{end_time}"
+        p15.text = end_text
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1549,6 +1668,9 @@ class InsApplyXML(QtWidgets.QMainWindow):
         start_date, end_date, start_time, end_time = self._get_treat_datetime(
             case_key, case_row
         )
+        if self._is_zero_time(treat_code):
+            end_date = start_date
+            start_time = end_time = "0000"
 
         p14 = ET.SubElement(pdata, "p14")
         p14.text = f"{start_date}{start_time}"
@@ -1650,6 +1772,9 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p12.text = string_utils.xstr(amount)  # 點數
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
+        if self._is_zero_time(ins_code):  # start_date 已含時間 (YYYMMDDHHMM)
+            start_date = end_date = f"{start_date[:-4]}0000"
+
         p14 = ET.SubElement(pdata, "p14")
         p14.text = start_date
         p15 = ET.SubElement(pdata, "p15")
@@ -1766,19 +1891,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        start_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{start_date}0000"
-
-        if pres_days > 0:
-            end_date = date_utils.west_date_to_nhi_date(
-                case_row["CaseDate"].date() + datetime.timedelta(days=pres_days - 1)
-            )
-            p15 = ET.SubElement(pdata, "p15")
-            p15.text = f"{end_date}0000"
-        else:
-            p15 = ET.SubElement(pdata, "p15")
-            p15.text = f"{start_date}0000"
+        self._set_order_time(pdata, case_row, ins_code, days=pres_days)
 
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(case_row["DoctorID"])
@@ -1825,12 +1938,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        start_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{start_date}0000"
-        end_date = start_date
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{end_date}0000"
+        self._set_order_time(pdata, case_row, ins_code)
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(case_row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1877,12 +1985,15 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        start_date = date_utils.west_date_to_nhi_date(infectious_date)
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{start_date}0000"
-        end_date = start_date
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{end_date}0000"
+        # 確診日期與就醫同一天才套用看診時間, 否則確診時間不明, 維持 0000
+        if self._to_date(infectious_date) == self._to_date(case_row["CaseDate"]):
+            order_time = None
+        else:
+            order_time = "0000"
+
+        self._set_order_time(
+            pdata, case_row, "NND000", case_date=infectious_date, order_time=order_time
+        )
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(case_row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1934,14 +2045,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        start_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{start_date}0000"
-        end_date = date_utils.west_date_to_nhi_date(
-            case_row["CaseDate"].date() + datetime.timedelta(days=pres_days - 1)
-        )
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{end_date}0000"
+        self._set_order_time(pdata, case_row, ins_code, days=pres_days)
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(case_row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -1999,11 +2103,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        case_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}0000"
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}0000"
+        self._set_order_time(pdata, case_row, pharmacy_code)
         p16 = ET.SubElement(pdata, "p16")
         if pharmacist is not None:
             p16.text = self._person_field(pharmacist, "ID")
@@ -2060,11 +2160,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        case_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}0000"
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}0000"
+        self._set_order_time(pdata, case_row, pharmacy_code)
         p16 = ET.SubElement(pdata, "p16")
         if pharmacy_code == "A31":
             _, pharmacist = self._pharmacist_on_duty(case_row)
@@ -2143,14 +2239,14 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        start_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{start_date}0000"
-        end_date = date_utils.west_date_to_nhi_date(
-            case_row["CaseDate"].date() + datetime.timedelta(days=pres_days - 1)
+        medicine_code = string_utils.xstr(prescript_row["InsCode"])
+        self._set_order_time(
+            pdata,
+            case_row,
+            medicine_code,
+            days=pres_days,
+            zero_time=ZERO_TIME_MEDICINE or self._is_zero_time(medicine_code),
         )
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{end_date}0000"
         p16 = ET.SubElement(pdata, "p16")
         p16.text = string_utils.xstr(case_row["DoctorID"])
         p17 = ET.SubElement(pdata, "p17")
@@ -2256,11 +2352,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
         p13 = ET.SubElement(pdata, "p13")
         p13.text = string_utils.xstr(self.sequence)  # 序號
 
-        case_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-        p14 = ET.SubElement(pdata, "p14")
-        p14.text = f"{case_date}0000"
-        p15 = ET.SubElement(pdata, "p15")
-        p15.text = f"{case_date}0000"
+        self._set_order_time(pdata, case_row, treat_code)
         p16 = ET.SubElement(pdata, "p16")
         p16.text = doctor_id
         p17 = ET.SubElement(pdata, "p17")
@@ -2300,11 +2392,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
             p13 = ET.SubElement(pdata, "p13")
             p13.text = string_utils.xstr(self.sequence)  # 序號
 
-            case_date = date_utils.west_date_to_nhi_date(case_row["CaseDate"])
-            p14 = ET.SubElement(pdata, "p14")
-            p14.text = f"{case_date}0000"
-            p15 = ET.SubElement(pdata, "p15")
-            p15.text = f"{case_date}0000"
+            self._set_order_time(pdata, case_row, care_row["InsCode"])
             p16 = ET.SubElement(pdata, "p16")
             p16.text = string_utils.xstr(case_row["DoctorID"])
             p17 = ET.SubElement(pdata, "p17")
@@ -2466,7 +2554,7 @@ class InsApplyXML(QtWidgets.QMainWindow):
             )
         else:
             if diag_fee > 0:
-                self._set_diagnosis(dbody, row, identifier)
+                self._set_diagnosis(dbody, row, case_row, identifier)
 
             if treat_fee > 0:
                 self._set_treatment(

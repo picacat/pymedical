@@ -8620,7 +8620,7 @@ def get_title_image(
                     代號:{clinic_id}<br>
                     電話:{clinic_telephone}<br>
                     {clinic_address}<br><br>
-                    <b><u>醫療費用收據</u></b><br>
+                    <b><u>{title}</u></b><br>
                 </center>
             </div>
         """
