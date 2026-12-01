@@ -131,6 +131,8 @@ class Reservation(QtWidgets.QMainWindow):
 
         self.ui.tableWidget_reservation_list.setColumnHidden(8, True)  # 隱藏診別
 
+        self._set_reservation_drag_drop()
+
         if self.no_reservation_time == "Y":
             self.ui.toolButton_hide_calendar.setVisible(False)
 
@@ -258,6 +260,9 @@ class Reservation(QtWidgets.QMainWindow):
         self.ui.action_modify_reservation.triggered.connect(self._modify_reservation)
         self.ui.action_cancel_reservation.triggered.connect(self._cancel_reservation)
         self.ui.action_lock_reservation.triggered.connect(self._lock_reservation)
+
+        self.ui.action_save_weekly_table.triggered.connect(self._save_weekly_table)
+        self.ui.action_copy_weekly_table.triggered.connect(self._copy_weekly_table)
 
         self.ui.action_print_reservation.triggered.connect(self._print_reservation)
         self.ui.action_print_reservation_list.triggered.connect(
@@ -1362,6 +1367,287 @@ class Reservation(QtWidgets.QMainWindow):
             set_combo_doctor=False
         )  # 重新讀取預約資料，其他電腦可能有變動
         dialog.deleteLater()
+
+    # ------------------------------------------------------------------
+    # 預約一覽表拖曳更改預約時段
+    # ------------------------------------------------------------------
+    RESERVE_KEY_MIME = "application/x-pymedical-reserve-key"
+
+    def _set_reservation_drag_drop(self):
+        self._drag_start_pos = None
+        self._drag_center_offset = None  # 游標到被拖曳 cell 中心的位移
+        self._drag_highlight_cell = None
+        self.can_drag_reservation = (
+            self.user_name == "超級使用者"
+            or personnel_utils.get_permission(
+                self.database, self.program_name, "更改預約", self.user_name
+            )
+            == "Y"
+        )
+
+        viewport = self.ui.tableWidget_reservation.viewport()
+        viewport.setAcceptDrops(True)
+        viewport.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        ui = getattr(self, "ui", None)
+        if ui is None or obj is not ui.tableWidget_reservation.viewport():
+            return super().eventFilter(obj, event)
+
+        event_type = event.type()
+        if event_type == QtCore.QEvent.MouseButtonPress:
+            if event.button() == QtCore.Qt.LeftButton:
+                self._drag_start_pos = event.pos()
+            else:
+                self._drag_start_pos = None
+        elif event_type == QtCore.QEvent.MouseMove:
+            if (
+                self._drag_start_pos is not None
+                and event.buttons() & QtCore.Qt.LeftButton
+                and (event.pos() - self._drag_start_pos).manhattanLength()
+                >= QtWidgets.QApplication.startDragDistance()
+            ):
+                start_pos = self._drag_start_pos
+                self._drag_start_pos = None
+                if self._start_reservation_drag(start_pos):
+                    return True
+        elif event_type == QtCore.QEvent.MouseButtonRelease:
+            self._drag_start_pos = None
+        elif event_type == QtCore.QEvent.DragEnter:
+            # DragEnter 只檢查來源, 若在這裡 ignore, 之後的 DragMove/Drop 都收不到
+            if event.mimeData().hasFormat(self.RESERVE_KEY_MIME):
+                event.setDropAction(QtCore.Qt.MoveAction)
+                event.accept()
+            else:
+                event.ignore()
+            return True
+        elif event_type == QtCore.QEvent.DragMove:
+            # 逐格判斷能不能放: 不能放的格子游標會顯示禁止符號
+            target = self._get_drop_target(self._get_drag_target_pos(event.pos()))
+            if target is not None:
+                self._highlight_drop_target(target[0], target[1])
+                event.setDropAction(QtCore.Qt.MoveAction)
+                event.accept()
+            else:
+                event.ignore()
+            return True
+        elif event_type == QtCore.QEvent.Drop:
+            self._drop_reservation(event)
+            return True
+
+        return super().eventFilter(obj, event)
+
+    # 開始拖曳: 只允許有 reserve_key 且未報到的預約
+    def _start_reservation_drag(self, pos):
+        if not self.can_drag_reservation:
+            return False
+
+        table = self.ui.tableWidget_reservation
+        index = table.indexAt(pos)
+        if not index.isValid():
+            return False
+
+        row_no, col_no = index.row(), index.column()
+        name = self._get_name_by_table(row_no, col_no)
+        if name is None or "保留預約" in name:
+            return False
+
+        reserve_key = self._get_reserve_key_by_table(row_no, col_no)  # 已報到回傳 None
+        if reserve_key in [None, ""]:
+            return False
+
+        mime_data = QtCore.QMimeData()
+        mime_data.setData(
+            self.RESERVE_KEY_MIME, QtCore.QByteArray(reserve_key.encode("utf-8"))
+        )
+        drag = QtGui.QDrag(table)
+        drag.setMimeData(mime_data)
+        # 拖曳時顯示 cell 本身, 抓住的位置維持不變
+        rect = table.visualRect(index)
+        drag.setPixmap(table.viewport().grab(rect))
+        drag.setHotSpot(pos - rect.topLeft())
+        self._drag_center_offset = rect.center() - pos
+
+        # 隱藏手形游標 (不能放的格子仍顯示禁止符號)
+        transparent_cursor = QtGui.QPixmap(1, 1)
+        transparent_cursor.fill(QtCore.Qt.transparent)
+        drag.setDragCursor(transparent_cursor, QtCore.Qt.MoveAction)
+
+        self._drag_highlight_cell = None
+        result = drag.exec_(QtCore.Qt.MoveAction)
+
+        self._drag_center_offset = None
+        self._drag_highlight_cell = None
+        if result != QtCore.Qt.MoveAction:  # 取消拖曳, 游標回到原本的預約
+            table.blockSignals(True)
+            table.setCurrentCell(row_no, col_no)
+            table.blockSignals(False)
+
+        return True
+
+    # 以被拖曳 cell 的中心點判斷目標, 而不是游標位置
+    def _get_drag_target_pos(self, pos):
+        if self._drag_center_offset is None:
+            return pos
+
+        return pos + self._drag_center_offset
+
+    # 拖曳經過可放置的格子時選取該格, 當作目標提示 (不觸發 itemSelectionChanged)
+    def _highlight_drop_target(self, row_no, col_no):
+        if self._drag_highlight_cell == (row_no, col_no):
+            return
+
+        self._drag_highlight_cell = (row_no, col_no)
+        table = self.ui.tableWidget_reservation
+        table.blockSignals(True)
+        table.setCurrentCell(row_no, col_no)
+        table.blockSignals(False)
+
+    # 目標格子: 姓名欄、空白、有診號 -> 回傳 (row_no, col_no, time, reserve_no)
+    def _get_drop_target(self, pos):
+        table = self.ui.tableWidget_reservation
+        index = table.indexAt(pos)
+        if not index.isValid():
+            return None
+
+        row_no, col_no = index.row(), index.column()
+        header = table.horizontalHeaderItem(col_no)
+        if header is None or header.text() != "姓名":
+            return None
+
+        name_item = table.item(row_no, col_no)
+        if name_item is not None and name_item.text().strip() != "":
+            return None
+
+        reserve_no_item = table.item(row_no, col_no - 1)
+        if reserve_no_item is None or reserve_no_item.text().strip() == "":
+            return None
+
+        time_item = table.item(row_no, col_no - 2)
+        time = time_item.text().strip()[:5] if time_item is not None else ""
+        if time == "":
+            time = "00:00"
+
+        return row_no, col_no, time, reserve_no_item.text().strip()
+
+    def _drop_reservation(self, event):
+        target = self._get_drop_target(self._get_drag_target_pos(event.pos()))
+        if target is None or not event.mimeData().hasFormat(self.RESERVE_KEY_MIME):
+            event.ignore()
+            return
+
+        reserve_key = bytes(event.mimeData().data(self.RESERVE_KEY_MIME)).decode(
+            "utf-8"
+        )
+        event.setDropAction(QtCore.Qt.MoveAction)
+        event.accept()
+
+        # 等拖曳迴圈結束後再跳確認框/重畫表格, 避免在 drop 事件中重建 table
+        QtCore.QTimer.singleShot(
+            0, lambda: self._move_reservation(reserve_key, *target)
+        )
+
+    def _move_reservation(self, reserve_key, row_no, col_no, time, reserve_no):
+        sql = "SELECT * FROM reserve WHERE ReserveKey = %s"
+        rows = self.database.select_record(sql, params=(reserve_key,))
+        if len(rows) <= 0:
+            system_utils.show_message_box(
+                QMessageBox.Warning,
+                "預約資料不存在",
+                '<font size="5" color="red"><b>此筆預約已被取消或不存在!</b></font>',
+                "可能已由其他工作站取消, 請重新整理預約名單.",
+            )
+            self.read_reservation()
+            return
+
+        row = rows[0]
+        if string_utils.xstr(row["Arrival"]) == "True":
+            system_utils.show_message_box(
+                QMessageBox.Warning,
+                "無法更改預約",
+                '<font size="5" color="red"><b>此筆預約已經報到, 無法更改時段!</b></font>',
+                "請先還原為未報到.",
+            )
+            self.read_reservation()
+            return
+
+        doctor = self.ui.comboBox_doctor.currentText()
+        period = self._get_period()
+        date = self.ui.dateEdit_reservation_date.date().toString("yyyy-MM-dd")
+
+        # 畫面可能是舊的, 寫入前再檢查一次目標診號是否已被預約
+        sql = """
+            SELECT ReserveKey FROM reserve
+            WHERE
+                DATE(ReserveDate) = %s AND
+                Period = %s AND
+                Doctor = %s AND
+                ReserveNo = %s AND
+                ReserveKey != %s
+        """
+        params = (date, period, doctor, reserve_no, reserve_key)
+        if len(self.database.select_record(sql, params=params)) > 0:
+            system_utils.show_message_box(
+                QMessageBox.Critical,
+                "預約號碼重複",
+                f'<font size="5" color="red"><b>{reserve_no}號已經被預約, 請重新選擇.</b></font>',
+                "可能已由其他工作站或網路預約佔用.",
+            )
+            self.read_reservation()
+            return
+
+        name = string_utils.xstr(row["Name"])
+        old_reserve_no = string_utils.xstr(row["ReserveNo"])
+        if self.no_reservation_time == "Y":
+            old_slot = f"{old_reserve_no}號"
+            new_slot = f"{reserve_no}號"
+        else:
+            old_time = row["ReserveDate"].strftime("%H:%M")
+            old_slot = f"{old_time} / {old_reserve_no}號"
+            new_slot = f"{time} / {reserve_no}號"
+
+        msg_box = QMessageBox()
+        msg_box.setIcon(QMessageBox.Question)
+        msg_box.setWindowTitle("更改預約時段")
+        msg_box.setText(f"""
+            <font size='4' color='blue'>
+                <b>確定將{name}的預約由 {old_slot} 改為 {new_slot}?</b>
+            </font>
+        """)
+        msg_box.addButton(QPushButton("取消"), QMessageBox.NoRole)
+        msg_box.addButton(QPushButton("確定"), QMessageBox.YesRole)
+        if not msg_box.exec_():
+            return
+
+        sql = """
+            UPDATE reserve
+            SET
+                ReserveDate = %s,
+                ReserveNo = %s
+            WHERE
+                ReserveKey = %s
+        """
+        params = (f"{date} {time}:00", reserve_no, reserve_key)
+        self.database.exec_sql(sql, params=params)
+
+        if self.system_settings.field("alleypin") == "Y":
+            alleypin_utils.change_reservation_alleypin_appointments(
+                self.database, self.system_settings, reserve_key
+            )
+
+        if self.system_settings.field("hainachuan") == "Y":
+            patient_key = string_utils.xstr(row["PatientKey"])
+            source = string_utils.xstr(row["Source"])
+            if source[:4] in ["初診預約", "網路初診", "視訊初診"]:
+                patient_key = source[:4]
+
+            hainachuan_utils.change_reservation(
+                self.database, self.system_settings, reserve_key, patient_key
+            )
+
+        self.read_reservation()
+        self.ui.tableWidget_reservation.setCurrentCell(row_no, col_no)
+        self.ui.tableWidget_reservation.setFocus()
 
     def _open_past_history(self):
         current_column = self.ui.tableWidget_reservation.currentColumn()
@@ -3736,3 +4022,215 @@ class Reservation(QtWidgets.QMainWindow):
         self.database.exec_sql(sql)
 
         return True
+
+    # 星期一 ~ 星期日 (date_utils: 0 = 星期一)
+    @staticmethod
+    def _get_weekday_names(region="zh_TW"):
+        return [date_utils.get_weekday_name(i, region) for i in range(7)]
+
+    # 該醫師此班別有排班的星期 (zh_TW), 取不到排班就回傳 None
+    def _get_duty_weekdays(self, doctor, period):
+        duty_weekdays = []
+        try:
+            for i in range(7):
+                weekday_en = date_utils.get_weekday_name(i, "en_US")
+                doctor_list = registration_utils.get_schedule_doctor_by_date_period(
+                    self.database, weekday_en, period
+                )
+                if doctor in doctor_list:
+                    duty_weekdays.append(date_utils.get_weekday_name(i, "zh_TW"))
+        except Exception:
+            return None
+
+        if len(duty_weekdays) <= 0:
+            return None
+
+        return duty_weekdays
+
+    # 勾選星期的對話框, 回傳勾選的星期 (zh_TW); 取消回傳 None
+    def _select_weekdays(self, title, message, checked_weekdays, disabled_weekdays=()):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QtWidgets.QVBoxLayout(dialog)
+
+        label = QtWidgets.QLabel(message)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+
+        list_widget = QtWidgets.QListWidget()
+        for weekday in self._get_weekday_names():
+            item = QtWidgets.QListWidgetItem(weekday)
+            if weekday in disabled_weekdays:
+                item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEnabled)
+                item.setCheckState(QtCore.Qt.Unchecked)
+            else:
+                item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+                if weekday in checked_weekdays:
+                    item.setCheckState(QtCore.Qt.Checked)
+                else:
+                    item.setCheckState(QtCore.Qt.Unchecked)
+            list_widget.addItem(item)
+        layout.addWidget(list_widget)
+
+        button_box = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        button_box.button(QtWidgets.QDialogButtonBox.Ok).setText("確定")
+        button_box.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        layout.addWidget(button_box)
+
+        if not dialog.exec_():
+            dialog.deleteLater()
+            return None
+
+        selected = [
+            list_widget.item(i).text()
+            for i in range(list_widget.count())
+            if list_widget.item(i).checkState() == QtCore.Qt.Checked
+        ]
+        dialog.deleteLater()
+
+        return selected
+
+    # 將畫面上的班表一次存成多個星期的指定班表 (預設勾選有排班的星期)
+    def _save_weekly_table(self):
+        doctor = self.ui.comboBox_doctor.currentText()
+        period = self._get_period()
+
+        if not self._has_table_data():
+            system_utils.show_message_box(
+                QMessageBox.Warning,
+                "儲存每週班表",
+                '<font color="red"><h3>目前畫面沒有班表可以儲存.</h3></font>',
+                "請先設定或讀取班表.",
+            )
+            return
+
+        duty_weekdays = self._get_duty_weekdays(doctor, period)
+        if duty_weekdays is None:  # 取不到排班, 預設全選
+            duty_weekdays = self._get_weekday_names()
+
+        weekday_list = self._select_weekdays(
+            "儲存每週班表",
+            f"將目前畫面的班表儲存為{doctor}醫師{period}以下星期的指定班表:\n"
+            "(預設勾選有排班的星期, 勾選的星期原有指定班表將被覆蓋)",
+            duty_weekdays,
+        )
+        if not weekday_list:
+            return
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for weekday in weekday_list:
+                self._save_table(doctor, weekday)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        self.read_reservation()
+
+        system_utils.show_message_box(
+            QMessageBox.Information,
+            "儲存每週班表完成",
+            f"""
+                <font color="red">
+                    <h3>已經儲存{doctor}醫師{period}的指定班表:<br>{"、".join(weekday_list)}</h3>
+                </font>
+            """,
+            "設定完成.",
+        )
+
+    # 將目前醫師此班別「各星期的指定班表」複製給其他醫師 (以資料庫為準, 不讀畫面)
+    # 每個星期各自複製自己的班表; 含初複診設定與不預約班表
+    def _copy_weekly_table(self):
+        table_doctor = self.ui.comboBox_doctor.currentText()
+        period = self._get_period()
+
+        sql = """
+            SELECT DISTINCT Weekday FROM reservation_table
+            WHERE
+                Doctor = %s AND
+                Period = %s AND
+                Weekday IS NOT NULL AND
+                ReservationDate IS NULL
+        """
+        rows = self.database.select_record(sql, params=(table_doctor, period))
+        source_weekdays = {row["Weekday"] for row in rows}
+        if len(source_weekdays) <= 0:
+            system_utils.show_message_box(
+                QMessageBox.Warning,
+                "複製每週班表",
+                f'<font color="red"><h3>{table_doctor}醫師{period}沒有指定班表可以複製.</h3></font>',
+                "請先儲存指定班表.",
+            )
+            return
+
+        doctor_list = personnel_utils.get_person(
+            self.database, "醫師", exclude_person=table_doctor
+        )
+        assign_doctor, ok = QInputDialog.getItem(
+            self,
+            "複製每週班表",
+            f"請選擇要將{table_doctor}醫師{period}的指定班表複製給哪位醫師?",
+            doctor_list,
+            0,
+            False,
+        )
+        if not ok:
+            return
+
+        no_table_weekdays = [
+            w for w in self._get_weekday_names() if w not in source_weekdays
+        ]
+        weekday_list = self._select_weekdays(
+            "複製每週班表",
+            f"將{table_doctor}醫師{period}以下星期的指定班表複製給{assign_doctor}醫師:\n"
+            f"(勾選的星期, {assign_doctor}醫師原有指定班表將被覆蓋; 灰色為來源沒有指定班表)",
+            source_weekdays,
+            disabled_weekdays=no_table_weekdays,
+        )
+        if not weekday_list:
+            return
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for weekday in weekday_list:
+                sql = """
+                    DELETE FROM reservation_table
+                    WHERE
+                        Doctor = %s AND
+                        Period = %s AND
+                        Weekday = %s AND
+                        ReservationDate IS NULL
+                """
+                self.database.exec_sql(sql, params=(assign_doctor, period, weekday))
+
+                sql = """
+                    INSERT INTO reservation_table
+                        (Period, Weekday, Doctor, RowNo, ColumnNo, Time, ReserveNo, ReserveType)
+                    SELECT
+                        Period, Weekday, %s, RowNo, ColumnNo, Time, ReserveNo, ReserveType
+                    FROM reservation_table
+                    WHERE
+                        Doctor = %s AND
+                        Period = %s AND
+                        Weekday = %s AND
+                        ReservationDate IS NULL
+                """
+                self.database.exec_sql(
+                    sql, params=(assign_doctor, table_doctor, period, weekday)
+                )
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        system_utils.show_message_box(
+            QMessageBox.Information,
+            "複製每週班表完成",
+            f"""
+                <font color="red">
+                    <h3>已經將{table_doctor}醫師{period}的指定班表複製給{assign_doctor}醫師:<br>{"、".join(weekday_list)}</h3>
+                </font>
+            """,
+            "請選擇預約醫師欄位確認資料是否正確.",
+        )

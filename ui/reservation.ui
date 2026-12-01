@@ -1269,9 +1269,11 @@
     </property>
     <addaction name="action_save_assigned_table"/>
     <addaction name="action_save_assigned_date_table"/>
+    <addaction name="action_save_weekly_table"/>
     <addaction name="separator"/>
     <addaction name="action_copy_assigned_table"/>
     <addaction name="action_copy_assigned_table_to_doctor"/>
+    <addaction name="action_copy_weekly_table"/>
     <addaction name="separator"/>
     <addaction name="action_remove_assigned_table"/>
     <addaction name="action_save_assigned_null_table"/>
@@ -1644,6 +1646,30 @@
    </property>
    <property name="toolTip">
     <string>複製指定班表至其他醫師</string>
+   </property>
+  </action>
+  <action name="action_save_weekly_table">
+   <property name="icon">
+    <iconset>
+     <normaloff>../icons/calendar.svg</normaloff>../icons/calendar.svg</iconset>
+   </property>
+   <property name="text">
+    <string>儲存一週班表</string>
+   </property>
+   <property name="toolTip">
+    <string>儲存指定日期班表</string>
+   </property>
+  </action>
+  <action name="action_copy_weekly_table">
+   <property name="icon">
+    <iconset>
+     <normaloff>../icons/edit-copy.svg</normaloff>../icons/edit-copy.svg</iconset>
+   </property>
+   <property name="text">
+    <string>複製一週班表至其他醫師</string>
+   </property>
+   <property name="toolTip">
+    <string>複製一週班表至其他醫師</string>
    </property>
   </action>
  </widget>
