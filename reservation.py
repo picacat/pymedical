@@ -1141,10 +1141,27 @@ class Reservation(QtWidgets.QMainWindow):
             "設定完成.",
         )
 
-    def _save_table(self, doctor, weekday=None, reservation_date=None):
+    # 畫面目前顯示的班表, 各診號的初複診設定 {診號: ReserveType}
+    # 必須在刪除任何班表之前取得 (存回同一天時, 刪除後就讀不到了)
+    def _get_reserve_type_map(self):
+        reserve_type_map = {}
+        for row in self._get_reservation_table_rows():
+            reserve_no = string_utils.xstr(row["ReserveNo"]).strip()
+            reserve_type = string_utils.xstr(row["ReserveType"]).strip()
+            if reserve_no != "" and reserve_type != "":
+                reserve_type_map[reserve_no] = reserve_type
+
+        return reserve_type_map
+
+    def _save_table(
+        self, doctor, weekday=None, reservation_date=None, reserve_type_map=None
+    ):
         if weekday is None and reservation_date is None:
             # 通用班表已作廢; 舊版這裡會 DELETE 該醫師該班別「全部」班表
             raise ValueError("通用班表已作廢, 必須指定星期或日期")
+
+        if reserve_type_map is None:
+            reserve_type_map = self._get_reserve_type_map()
 
         period = self._get_period()
 
@@ -1181,6 +1198,7 @@ class Reservation(QtWidgets.QMainWindow):
                         time.text().strip(),
                         reserve_no.text().strip(),
                         reservation_date=reservation_date,
+                        reserve_type=reserve_type_map.get(reserve_no.text().strip()),
                     )
 
     def _save_null_table(self, doctor, weekday, period):
@@ -1231,6 +1249,7 @@ class Reservation(QtWidgets.QMainWindow):
         time,
         reserve_no,
         reservation_date=None,
+        reserve_type=None,
     ):
         fields = [
             "Period",
@@ -1241,6 +1260,7 @@ class Reservation(QtWidgets.QMainWindow):
             "Time",
             "ReserveNo",
             "ReservationDate",
+            "ReserveType",
         ]
 
         data = [
@@ -1252,6 +1272,7 @@ class Reservation(QtWidgets.QMainWindow):
             time,
             reserve_no,
             reservation_date,
+            reserve_type,
         ]
 
         self.database.insert_record("reservation_table", fields, data)
@@ -4121,10 +4142,12 @@ class Reservation(QtWidgets.QMainWindow):
         if not weekday_list:
             return
 
+        reserve_type_map = self._get_reserve_type_map()  # 迴圈前取一次
+
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
             for weekday in weekday_list:
-                self._save_table(doctor, weekday)
+                self._save_table(doctor, weekday, reserve_type_map=reserve_type_map)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
