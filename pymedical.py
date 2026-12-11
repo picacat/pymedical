@@ -53,6 +53,7 @@ from libs import (
     notification_utils,
     personnel_utils,
     string_utils,
+    support_doctor_utils,
     system_utils,
     ui_utils,
     voice_utils,
@@ -2544,6 +2545,12 @@ class PyMedical(QtWidgets.QMainWindow):
         self.label_version.setText(f"版本: {self.version}")
         self.label_server_ip.setText(f"伺服器IP: {self.host}")
 
+    def notify_support_doctor(self, doctor_name):
+        """支援醫師報備檢查: 今天在報備期間內就不再詢問."""
+        support_doctor_utils.check_support_doctor_report(
+            self, self.database, doctor_name
+        )
+
     def setup_hourly_refresh(self):
         # 先算出距離下個整點還有多少毫秒
         now = datetime.datetime.now()
@@ -2597,6 +2604,9 @@ class PyMedical(QtWidgets.QMainWindow):
             self._set_login_statistics(user_name)
         else:
             self._init_statistics_dicts()
+
+        if position in ["支援醫師"]:
+            self.notify_support_doctor(user_name)
 
         login_dialog.deleteLater()
 
@@ -2932,6 +2942,9 @@ def setup_user_environment(py_medical, user_name, position):
         statistics.start_statistics()
         py_medical.statistics_dicts = statistics.statistics_dicts
         del statistics
+
+    if position in ["支援醫師"]:
+        py_medical.notify_support_doctor(user_name)
 
     py_medical.system_settings.post("使用者", user_name)
     py_medical.system_settings.post("使用者ip", current_ip_address)
