@@ -1031,6 +1031,13 @@ class PyMedical(QtWidgets.QMainWindow):
             self._create_shortcut
         )  # 產生讀卡機控制軟體6.0捷徑
 
+        # 支援醫師報備查詢 (程式動態加入, 不需修改 .ui)
+        self.action_support_doctor_report = QtWidgets.QAction("支援醫師報備查詢", self)
+        self.action_support_doctor_report.triggered.connect(
+            lambda: support_doctor_utils.open_support_report_list(self, self.database)
+        )
+        self.ui.menu_administrative.addAction(self.action_support_doctor_report)
+
     # 設定 css style
     def _set_style(self):
         self.ui.label_system_name.setText(f"<b>{self.clinic_name} 醫療資訊管理系統</b>")

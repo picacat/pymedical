@@ -128,6 +128,78 @@ class DialogSupportPeriod(QtWidgets.QDialog):
         return self.dateEdit_end.date().toPyDate()
 
 
+class DialogSupportReportList(QtWidgets.QDialog):
+    """查看支援報備資料 (唯讀)."""
+
+    HEADERS = ["醫師", "支援起日", "支援迄日", "登錄日期"]
+
+    def __init__(self, parent, database):
+        super().__init__(parent)
+        self.database = database
+        self.setWindowTitle("支援醫師報備查詢")
+        self.resize(640, 480)
+
+        self.tableWidget = QtWidgets.QTableWidget(0, len(self.HEADERS))
+        self.tableWidget.setHorizontalHeaderLabels(self.HEADERS)
+        self.tableWidget.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tableWidget.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tableWidget.setAlternatingRowColors(True)
+        self.tableWidget.verticalHeader().setVisible(False)
+        self.tableWidget.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.Stretch
+        )
+
+        button_box = QtWidgets.QDialogButtonBox()
+        button_box.addButton("關閉", QtWidgets.QDialogButtonBox.RejectRole)
+        button_box.rejected.connect(self.reject)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(self.tableWidget)
+        layout.addWidget(button_box)
+
+        self._read_data()
+
+    def _read_data(self):
+        ensure_table(self.database)  # 從來沒有支援醫師登入過時, 表還不存在
+        sql = f"""
+            SELECT Doctor, StartDate, EndDate, CreatedAt FROM {TABLE_NAME}
+            ORDER BY StartDate DESC, Doctor
+        """
+        rows = self.database.select_record(sql)
+
+        self.tableWidget.setRowCount(len(rows))
+        for row_no, row in enumerate(rows):
+            values = [
+                str(row["Doctor"]),
+                _date_str(row["StartDate"]),
+                _date_str(row["EndDate"]),
+                _date_str(row["CreatedAt"], with_time=True),
+            ]
+            for col_no, value in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setTextAlignment(QtCore.Qt.AlignCenter)
+                self.tableWidget.setItem(row_no, col_no, item)
+
+
+def _date_str(value, with_time=False):
+    if value is None:
+        return ""
+
+    if with_time and isinstance(value, datetime.datetime):
+        return value.strftime("%Y-%m-%d %H:%M")
+
+    if isinstance(value, (datetime.date, datetime.datetime)):
+        return value.strftime("%Y-%m-%d")
+
+    return str(value)
+
+
+def open_support_report_list(parent, database):
+    dialog = DialogSupportReportList(parent, database)
+    dialog.exec_()
+    dialog.deleteLater()
+
+
 def _ask_reported(parent):
     msg_box = QMessageBox(parent)
     msg_box.setIcon(QMessageBox.Question)
