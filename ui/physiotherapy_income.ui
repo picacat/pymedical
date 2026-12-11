@@ -102,6 +102,17 @@
           </property>
          </spacer>
         </item>
+        <item>
+         <widget class="QPushButton" name="pushButton_export_to_excel">
+          <property name="text">
+           <string>匯出Excel</string>
+          </property>
+          <property name="icon">
+           <iconset>
+            <normaloff>../icons/document-export.png</normaloff>../icons/document-export.png</iconset>
+          </property>
+         </widget>
+        </item>
        </layout>
       </item>
       <item>

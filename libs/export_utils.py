@@ -48,115 +48,6 @@ def add_border_to_all_cells(sheet):
             cell.border = border
 
 
-def export_table_widget_to_excel(
-    excel_file_name,
-    in_table_widget,
-    hidden_column=None,
-    numeric_cell=None,
-    title=None,
-    column_width=None,
-    calc_total=False,
-    mark_col_no=None,
-    variant_col=None,
-):
-    if numeric_cell is None:
-        numeric_cell = []
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "sheet1"
-
-    if column_width is not None:
-        for i in range(len(column_width)):
-            ws.column_dimensions[chr(ord("A") + i)].width = column_width[i]
-
-    header_row = []
-    for col_no in range(in_table_widget.columnCount()):
-        if hidden_column is not None and col_no in hidden_column:
-            continue
-
-        if in_table_widget.horizontalHeaderItem(col_no) is None:
-            continue
-
-        header_row.append(in_table_widget.horizontalHeaderItem(col_no).text())
-
-    if title is not None:
-        ws.append([title])
-
-    ws.append(header_row)
-
-    cell_list = string_utils.get_cell_name(end="ZZ")
-
-    start_no = 3
-    last_row_no = start_no  # 從row3開始填入資料
-    for row_no in range(in_table_widget.rowCount()):
-        if in_table_widget.isRowHidden(row_no):
-            continue
-
-        if mark_col_no is not None:
-            check_box = in_table_widget.cellWidget(row_no, mark_col_no)
-            if not check_box.isChecked():
-                continue
-
-        last_row_no += 1
-        row = []
-        for col_no in range(in_table_widget.columnCount()):
-            if hidden_column is not None and col_no in hidden_column:
-                continue
-
-            item = in_table_widget.item(row_no, col_no)
-            item_text = ""
-            if item is not None:
-                try:
-                    item_text = item.text()
-                    item_text = string_utils.remove_illegal_characters(item_text)
-                except Exception:
-                    pass
-
-            if numeric_cell is not None and col_no in numeric_cell:
-                item_text = item_text.replace(",", "")
-                item_text = number_utils.get_float(item_text)
-
-            if (
-                variant_col is not None
-                and col_no == variant_col
-                and item_text in ["", None]
-            ):
-                item = in_table_widget.cellWidget(row_no, col_no)
-                try:
-                    item_text = item.text()
-                    item_text = item_text.replace('<br><font size="2" color="red">', "")
-                    item_text = item_text.replace("</font>", "")
-                except Exception:
-                    item_text = ""
-
-            row.append(item_text)
-
-        ws.append(row)
-
-    if calc_total:
-        row = []
-        for col_no in range(in_table_widget.columnCount()):
-            if hidden_column is not None and col_no in hidden_column:
-                continue
-
-            item_text = ""
-            if numeric_cell is not None and col_no in numeric_cell:
-                cell_name = cell_list[col_no - 4]
-                item_text = f"=SUM({cell_name}{start_no}:{cell_name}{last_row_no - 1})"
-
-            row.append(item_text)
-
-        ws.append(row)
-
-    wb.save(excel_file_name)
-
-    try:
-        # subprocess.Popen([(excel_file_name)], shell=True)
-        open_file(excel_file_name)
-    except Exception:
-        pass
-
-
 def open_file(path):
     if platform.system() == "Windows":
         os.startfile(path)
@@ -3724,3 +3615,112 @@ def export_correction_reg_income_txt(
 
     with open(txt_filename, "w", encoding="big5") as f:
         f.writelines(lines)
+
+
+def _cell_text(table, row_no, col_no):
+    """先讀 item，沒有的話讀 cellWidget（QLabel 等）"""
+    item = table.item(row_no, col_no)
+    if item is not None:
+        try:
+            return string_utils.remove_illegal_characters(item.text())
+        except Exception:
+            return ""
+
+    widget = table.cellWidget(row_no, col_no)
+    if widget is not None and hasattr(widget, "text"):
+        try:
+            text = widget.text()
+            text = text.replace('<br><font size="2" color="red">', "")
+            text = text.replace("</font>", "")
+            return string_utils.remove_illegal_characters(text)
+        except Exception:
+            return ""
+
+    return ""
+
+
+def export_table_widget_to_excel(
+    excel_file_name,
+    in_table_widget,
+    hidden_column=None,
+    numeric_cell=None,
+    title=None,
+    column_width=None,
+    calc_total=False,
+    mark_col_no=None,
+    variant_col=None,  # 保留參數相容，現在所有欄都會 fallback 讀 cellWidget
+    export_row_header=None,  # None = 自動偵測有沒有 verticalHeaderItem
+):
+    hidden_column = set(hidden_column or [])
+    numeric_cell = set(numeric_cell or [])
+
+    table = in_table_widget
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "sheet1"
+
+    # 要匯出的欄位：只用 hidden_column 決定，表頭和資料用同一份清單，不會錯位
+    export_cols = [c for c in range(table.columnCount()) if c not in hidden_column]
+
+    # 自動偵測列標題
+    if export_row_header is None:
+        export_row_header = any(
+            table.verticalHeaderItem(r) is not None for r in range(table.rowCount())
+        )
+
+    if title is not None:
+        ws.append([title])
+
+    header_row = [""] if export_row_header else []
+    for col_no in export_cols:
+        h = table.horizontalHeaderItem(col_no)
+        header_row.append(h.text() if h is not None else "")
+    ws.append(header_row)
+
+    first_data_row = ws.max_row + 1  # 不管有沒有 title 都正確
+
+    for row_no in range(table.rowCount()):
+        if table.isRowHidden(row_no):
+            continue
+
+        if mark_col_no is not None:
+            check_box = table.cellWidget(row_no, mark_col_no)
+            if check_box is None or not check_box.isChecked():
+                continue
+
+        row = []
+        if export_row_header:
+            v = table.verticalHeaderItem(row_no)
+            row.append(v.text() if v is not None else "")
+
+        for col_no in export_cols:
+            text = _cell_text(table, row_no, col_no)
+            if col_no in numeric_cell:
+                text = number_utils.get_float(text.replace(",", ""))
+            row.append(text)
+
+        ws.append(row)
+
+    last_data_row = ws.max_row
+
+    if calc_total and last_data_row >= first_data_row:
+        offset = 1 if export_row_header else 0
+        row = ["合計"] if export_row_header else []
+        for i, col_no in enumerate(export_cols):
+            if col_no in numeric_cell:
+                letter = get_column_letter(i + 1 + offset)
+                row.append(f"=SUM({letter}{first_data_row}:{letter}{last_data_row})")
+            else:
+                row.append("")
+        ws.append(row)
+
+    if column_width is not None:
+        for i, w in enumerate(column_width):
+            ws.column_dimensions[get_column_letter(i + 1)].width = w
+
+    wb.save(excel_file_name)
+
+    try:
+        open_file(excel_file_name)
+    except Exception:
+        pass
