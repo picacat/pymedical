@@ -1,6 +1,6 @@
 import os
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtWidgets import QMessageBox, QPushButton
 
 from libs import (
@@ -31,6 +31,9 @@ class PatientData(QtWidgets.QMainWindow):
         self.ui = None
         self.name_warning = False
         self.quit_save = False
+
+        self.duplicate_patient = False
+        self.last_warned_id = None
 
         self.image_file_path = self.system_settings.field("影像檔路徑")
         self.user_name = system_utils.get_user_name(self.system_settings)
@@ -105,6 +108,7 @@ class PatientData(QtWidgets.QMainWindow):
         self.ui.lineEdit_name.editingFinished.connect(self._validate_name)
         self.ui.lineEdit_id.editingFinished.connect(self._check_id)
         self.ui.lineEdit_id.textEdited.connect(self._id_edited)
+        self.ui.lineEdit_id.editingFinished.connect(self._validate_patient_id)
         self.ui.lineEdit_telephone.editingFinished.connect(self._phone_editing_finished)
         self.ui.lineEdit_cellphone.editingFinished.connect(self._phone_editing_finished)
         self.ui.comboBox_nursing_home.currentIndexChanged.connect(
@@ -369,6 +373,7 @@ class PatientData(QtWidgets.QMainWindow):
         )
         self.ui.comboBox_gender.setCurrentText(self.ic_card.basic_data["gender"])
         self._set_nationality()
+        QtCore.QTimer.singleShot(0, self._validate_patient_id)
 
     def _set_patient(self):
         self.ui.lineEdit_patient_key.setText(
@@ -515,6 +520,7 @@ class PatientData(QtWidgets.QMainWindow):
         return True
 
     def save_patient(self):
+        self.last_warned_id = None  # 讓這次存檔一定會警告一次
         self.ui.lineEdit_patient_key.setFocus(True)
 
         if (
@@ -530,6 +536,9 @@ class PatientData(QtWidgets.QMainWindow):
             return None
 
         if self.quit_save:
+            return None
+
+        if not self._validate_patient_id():
             return None
 
         if not self._check_patient_ok():
@@ -753,6 +762,7 @@ class PatientData(QtWidgets.QMainWindow):
             self.ui.lineEdit_cellphone.setText(remote_patient["Cellphone"])
             self.ui.lineEdit_address.setText(remote_patient["Address"])
             self._set_nationality()
+            self._validate_patient_id()
 
         del dialog
 
@@ -888,3 +898,66 @@ class PatientData(QtWidgets.QMainWindow):
             sender.setStyleSheet("color:darkred; font-weight:bold")
         else:
             sender.setStyleSheet(None)
+
+    def _check_duplicate_patient_id(self, patient_id):
+        patient_id = patient_id.strip()
+        if patient_id == "":
+            return None
+
+        sql = "SELECT PatientKey, Name, Birthday FROM patient WHERE ID = %s"
+        params = [patient_id]
+        if self.patient_key is not None:  # 編輯舊病患, 排除自己
+            sql += " AND PatientKey != %s"
+            params.append(self.patient_key)
+        sql += " LIMIT 1"
+
+        rows = self.database.select_record(sql, params=tuple(params))
+        if rows:
+            return rows[0]
+
+        return None
+
+    def _is_id_changed(self, patient_id):
+        if self.patient is None:  # 新病患
+            return True
+
+        return patient_id != string_utils.xstr(self.patient["ID"]).strip()
+
+    def _validate_patient_id(self, force_warning=False):
+        patient_id = self.ui.lineEdit_id.text().strip()
+
+        duplicate = None
+        if self._is_id_changed(patient_id):
+            duplicate = self._check_duplicate_patient_id(patient_id)
+
+        self.duplicate_patient = duplicate is not None
+        self.ui.action_save.setEnabled(not self.duplicate_patient)
+
+        if duplicate is None:
+            self.last_warned_id = None
+            return True
+
+        if not force_warning and patient_id == self.last_warned_id:
+            return False
+
+        self.last_warned_id = patient_id
+        self._show_duplicate_warning(patient_id, duplicate)
+        return False
+
+    def _show_duplicate_warning(self, patient_id, row):
+        system_utils.show_message_box(
+            QMessageBox.Critical,
+            "身分證號重複",
+            f"""
+                <font size='4' color='red'>
+                    <b>此身分證號已有病患資料, 不允許存檔!</b>
+                </font><br>
+                <font size='4' color='blue'>
+                    病歷號碼: {row["PatientKey"]}<br>
+                    病患姓名: {string_utils.xstr(row["Name"])}<br>
+                    出生日期: {string_utils.xstr(row["Birthday"])}<br>
+                    身分證號: {patient_id}
+                </font>
+            """,
+            "請確認身分證號是否輸入錯誤, 或直接使用既有的病患資料.",
+        )
