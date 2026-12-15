@@ -169,6 +169,12 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
 
         self.read_only_columns.sort()  # 2026-09 只排一次, 不要每列都排
 
+        self.dosage_delegate = prescript_utils.set_dosage_delegate(
+            self.ui.tableWidget_prescript,
+            prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"],
+            self.dosage_mode,
+        )
+
         self._set_table_width()
         self._set_combo_box()
         self._set_discount_visible()
@@ -657,7 +663,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
                     self.append_null_medicine()
                     self.ui.tableWidget_prescript.setCurrentCell(
                         current_row + 1,
-                        prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"],
+                        prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"],
                     )
 
                 self.ui.tableWidget_prescript.setFocus()
@@ -669,8 +675,8 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
 
         self.ui.tableWidget_prescript.setFocus()
         if self.prescript_edit_mode == "Y" and current_column in [
-            prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"],
-            prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"],
+            prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"],
+            prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"],
         ]:
             self.ui.tableWidget_prescript.edit(
                 self.ui.tableWidget_prescript.currentIndex()
@@ -718,7 +724,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             if self.ui.tableWidget_prescript.rowCount() >= 2:
                 self.ui.tableWidget_prescript.removeRow(current_row)
                 self.ui.tableWidget_prescript.setCurrentCell(
-                    0, prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"]
+                    0, prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"]
                 )
             return
 
@@ -730,12 +736,12 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             if current_row < self.ui.tableWidget_prescript.rowCount() - 1:
                 self.ui.tableWidget_prescript.setCurrentCell(
                     current_row + 1,
-                    prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"],
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"],
                 )
             elif current_row == self.ui.tableWidget_prescript.rowCount() - 1:
                 self.ui.tableWidget_prescript.setCurrentCell(
                     0,
-                    prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"],
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"],
                 )
             return
 
@@ -797,7 +803,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             else:
                 self.ui.tableWidget_prescript.setCurrentCell(
                     current_row + 1,
-                    prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"],
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"],
                 )
         else:
             dialog = dialog_utils.get_dialog_input_medicine(
@@ -856,7 +862,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             if append_medicine == QMessageBox.RejectRole:
                 item = self.ui.tableWidget_prescript.item(
                     self.ui.tableWidget_prescript.currentRow(),
-                    prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"],
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"],
                 )
                 if item is not None:
                     item.setText(None)
@@ -1326,9 +1332,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
     def _set_medicine_data(self, row_no, row):
         medicine_key = row["MedicineKey"]
         medicine_name = string_utils.xstr(row["MedicineName"])
-        dosage = string_utils.get_formatted_str(
-            self.system_settings.field("劑量形式"), row["Dosage"]
-        )
+        dosage = string_utils.get_formatted_str(self.dosage_mode, row["Dosage"])
         price = string_utils.get_formatted_str("單價", row["Price"])
         amount = string_utils.get_formatted_str("單價", row["Amount"])
         in_price = number_utils.get_float(row["InPrice"])
@@ -3579,7 +3583,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
 
         for row_no in range(self.ui.tableWidget_prescript.rowCount()):
             medicine_type = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["MedicineType"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineType"], row_no
             )
             if medicine_type not in ["單方", "複方"]:
                 continue
@@ -3603,7 +3607,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
         numerator_completed = False
         for row_no in range(self.ui.tableWidget_prescript.rowCount()):
             medicine_type = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["MedicineType"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineType"], row_no
             )
             if medicine_type not in ["單方", "複方"]:
                 continue
@@ -3630,7 +3634,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
         denominator = 0
         for row_no in range(self.ui.tableWidget_prescript.rowCount()):
             medicine_type = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["MedicineType"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineType"], row_no
             )
             if medicine_type not in ["單方", "複方"]:
                 continue
@@ -3656,7 +3660,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             for row_no in range(self.ui.tableWidget_prescript.rowCount()):
                 self.ui.tableWidget_prescript.setItem(
                     row_no,
-                    prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"],
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"],
                     QtWidgets.QTableWidgetItem(None),
                 )
 
@@ -3665,25 +3669,25 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
 
         for row_no in range(self.ui.tableWidget_prescript.rowCount()):
             medicine_type = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["MedicineType"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineType"], row_no
             )
             if medicine_type not in ["單方", "複方"]:
                 continue
 
             numerator = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["Instruction"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["Instruction"], row_no
             )
             numerator = number_utils.get_float(numerator)
 
             medicine_name = self.table_widget_prescript.field_value(
-                prescript_utils.INS_PRESCRIPT_COL_NO["MedicineName"], row_no
+                prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineName"], row_no
             )
             if (
                 medicine_name not in ["", None, "自費粉藥", "自費水藥"]
                 and numerator == 0
             ):  # 扣掉instruction = 0的劑量
                 dosage = self.table_widget_prescript.field_value(
-                    prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"], row_no
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["Dosage"], row_no
                 )
                 dosage = number_utils.get_float(dosage)
                 total_dosage -= dosage
@@ -3718,7 +3722,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
         with signals_blocked(self.ui.tableWidget_prescript):
             for row_no in range(self.ui.tableWidget_prescript.rowCount()):
                 medicine_type = self.table_widget_prescript.field_value(
-                    prescript_utils.INS_PRESCRIPT_COL_NO["MedicineType"], row_no
+                    prescript_utils.SELF_PRESCRIPT_COL_NO["MedicineType"], row_no
                 )
                 if medicine_type not in ["單方", "複方"]:
                     continue

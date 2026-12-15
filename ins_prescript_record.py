@@ -140,6 +140,8 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         self.no_ins_cost = self.system_settings.field("不要顯示健保用藥成本")
         self.no_massage = self.system_settings.field("不申報傷科治療")
         self.no_merge_treat = self.system_settings.field("不申報針傷合併治療")
+        self.dosage_mode = self.system_settings.field("劑量模式")
+
         self.is_vegetarian = False
         vegetarian = patient_utils.get_patient_extension_settings(
             self.database, self.parent.patient_key, "吃素"
@@ -283,6 +285,11 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             ):
                 self.ui.checkBox_no_pharmacy.setChecked(True)
 
+        self.dosage_delegate = prescript_utils.set_dosage_delegate(
+            self.ui.tableWidget_prescript,
+            prescript_utils.INS_PRESCRIPT_COL_NO["Dosage"],
+            self.dosage_mode,
+        )
         self._set_table_width()
         self._set_combo_box()
         self.set_treat_ui()
@@ -1081,7 +1088,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         self.check_total_costs(current_row)
 
     def _set_dosage_format(self, row_no, col_no):
-        if self.system_settings.field("劑量模式") in ["日劑量", "總量"]:
+        if self.dosage_mode in ["日劑量", "總量"]:
             dosage_format = ".1f"
         else:
             dosage_format = ".2f"
@@ -1423,7 +1430,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         ):
             return False
 
-        dosage_mode = self.system_settings.field("劑量模式")
+        dosage_mode = self.dosage_mode
         if dosage_mode in [None, ""]:
             dosage_mode = "日劑量"
 
@@ -1886,9 +1893,9 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             in_price_mark = ""
 
         if dosage != "":
-            if self.system_settings.field("劑量模式") in ["日劑量", "總量"]:
+            if self.dosage_mode in ["日劑量", "總量"]:
                 dosage = f"{row['Dosage']:.1f}"
-            elif self.system_settings.field("劑量模式") == "次劑量":
+            elif self.dosage_mode == "次劑量":
                 dosage = f"{row['Dosage']:.2f}"
 
         prescript_row = [
@@ -4336,7 +4343,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             database=self.database,
             medicine_set=self.medicine_set,
         )
-        if self.system_settings.field("劑量模式") == "次劑量":
+        if self.dosage_mode == "次劑量":
             packages = number_utils.get_integer(self.ui.comboBox_package.currentText())
             if packages <= 0:
                 packages = 1

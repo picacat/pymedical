@@ -4,7 +4,7 @@ import os
 import re
 
 from lxml import etree as ET
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QAbstractItemView, QInputDialog, QMessageBox
 
 from libs import (
@@ -85,6 +85,48 @@ INS_CARE_COL_NO = {
 }
 
 PRESCRIPT_TREAT = ["穴道", "處置"]
+
+
+class DosageDelegate(QtWidgets.QStyledItemDelegate):
+    """劑量欄專用: 只能輸入 999.9 (或 999.99) 格式, 不接受負號與其他字元."""
+
+    def __init__(self, int_digits=3, decimals=1, parent=None):
+        super().__init__(parent)
+        self.decimals = decimals
+        self.regex = QtCore.QRegularExpression(
+            rf"^[0-9]{{0,{int_digits}}}(\.[0-9]{{0,{decimals}}})?$"
+        )
+
+    def createEditor(self, parent, option, index):
+        editor = QtWidgets.QLineEdit(parent)
+        editor.setValidator(QtGui.QRegularExpressionValidator(self.regex, editor))
+        editor.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        return editor
+
+    def setEditorData(self, editor, index):
+        value = index.data(QtCore.Qt.EditRole)
+        editor.setText("" if value is None else str(value).strip())
+
+    def setModelData(self, editor, model, index):
+        text = editor.text().strip()
+        if text in ("", "."):
+            model.setData(index, "", QtCore.Qt.EditRole)
+            return
+
+        try:
+            value = float(text)
+        except ValueError:
+            return
+
+        model.setData(index, f"{value:.{self.decimals}f}", QtCore.Qt.EditRole)
+
+
+def set_dosage_delegate(table_widget, col_no, dosage_mode):
+    """劑量欄掛上 DosageDelegate; 回傳 delegate, 呼叫端務必存在 self 上."""
+    decimals = 1 if dosage_mode in ["日劑量", "總量"] else 2
+    delegate = DosageDelegate(3, decimals, table_widget)
+    table_widget.setItemDelegateForColumn(col_no, delegate)
+    return delegate
 
 
 # 取得服藥頻率代碼
