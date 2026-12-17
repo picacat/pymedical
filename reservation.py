@@ -369,6 +369,7 @@ class Reservation(QtWidgets.QMainWindow):
         self.ui.action_set_reserve_type3.triggered.connect(
             lambda: self._set_reserve_type("初複診")
         )
+        self.ui.action_resend_hainachuan.triggered.connect(self._resend_hainachuan)
 
     def _collapse_calendar(self):
         expand_column_list = [3, 8, 13, 18]
@@ -4256,4 +4257,89 @@ class Reservation(QtWidgets.QMainWindow):
                 </font>
             """,
             "請選擇預約醫師欄位確認資料是否正確.",
+        )
+
+    # 補上傳預約名單至海納川 (排除網路產生的預約)
+    def _resend_hainachuan(self):
+        if self.system_settings.field("hainachuan") != "Y":
+            system_utils.show_message_box(
+                QMessageBox.Warning,
+                "補上傳海納川",
+                '<font color="red"><h3>系統未啟用海納川連線.</h3></font>',
+                "請確認系統設定.",
+            )
+            return
+
+        table = self.ui.tableWidget_reservation_list
+        reserve_key_list = []
+        skip_count = 0
+        for row_no in range(table.rowCount()):
+            reserve_key_item = table.item(row_no, 0)
+            if reserve_key_item is None or reserve_key_item.text().strip() == "":
+                continue
+
+            source_item = table.item(row_no, 11)
+            source = source_item.text() if source_item is not None else ""
+            if "網路" in source:  # 網路產生的預約, 海納川已有資料
+                skip_count += 1
+                continue
+
+            reserve_key_list.append(reserve_key_item.text().strip())
+
+        if len(reserve_key_list) <= 0:
+            system_utils.show_message_box(
+                QMessageBox.Information,
+                "補上傳海納川",
+                "<h3>預約名單中沒有需要補上傳的資料.</h3>",
+                f"已排除網路預約 {skip_count} 筆.",
+            )
+            return
+
+        msg_box = QMessageBox()
+        msg_box.setIcon(QMessageBox.Question)
+        msg_box.setWindowTitle("補上傳海納川")
+        msg_box.setText(f"""
+            <font size='4' color='blue'>
+                <b>確定將預約名單中的 {len(reserve_key_list)} 筆預約重新上傳至海納川?</b>
+            </font>
+        """)
+        msg_box.setInformativeText(f"已排除網路預約 {skip_count} 筆.")
+        msg_box.addButton(QPushButton("取消"), QMessageBox.NoRole)
+        msg_box.addButton(QPushButton("確定"), QMessageBox.YesRole)
+        if not msg_box.exec_():
+            return
+
+        progress = QtWidgets.QProgressDialog(
+            "上傳中...", "中止", 0, len(reserve_key_list), self
+        )
+        progress.setWindowTitle("補上傳海納川")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        success_count = 0
+        fail_list = []
+        for i, reserve_key in enumerate(reserve_key_list):
+            if progress.wasCanceled():
+                break
+
+            progress.setValue(i)
+            progress.setLabelText(f"上傳中... {i + 1}/{len(reserve_key_list)}")
+            QtWidgets.QApplication.processEvents()
+
+            try:
+                hainachuan_utils.add_reservation(
+                    self.database, self.system_settings, reserve_key
+                )
+                success_count += 1
+            except Exception as e:
+                fail_list.append(f"{reserve_key}: {e}")
+
+        progress.setValue(len(reserve_key_list))
+
+        fail_text = "<br>".join(fail_list[:20])
+        system_utils.show_message_box(
+            QMessageBox.Information,
+            "補上傳海納川完成",
+            f"<h3>成功 {success_count} 筆, 失敗 {len(fail_list)} 筆.</h3>",
+            f"失敗的 reserve_key:<br>{fail_text}" if fail_list else "全部上傳完成.",
         )

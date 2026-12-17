@@ -1262,6 +1262,8 @@
     <addaction name="action_export_web_reservation_excel"/>
     <addaction name="separator"/>
     <addaction name="action_set_not_arrival"/>
+    <addaction name="separator"/>
+    <addaction name="action_resend_hainachuan"/>
    </widget>
    <widget class="QMenu" name="menu_reservation_table">
     <property name="title">
@@ -1670,6 +1672,18 @@
    </property>
    <property name="toolTip">
     <string>複製一週班表至其他醫師</string>
+   </property>
+  </action>
+  <action name="action_resend_hainachuan">
+   <property name="icon">
+    <iconset>
+     <normaloff>../icons/dialog-ok.svg</normaloff>../icons/dialog-ok.svg</iconset>
+   </property>
+   <property name="text">
+    <string>補上傳海納川資料</string>
+   </property>
+   <property name="toolTip">
+    <string>補上傳海納川資料</string>
    </property>
   </action>
  </widget>

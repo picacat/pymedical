@@ -29,7 +29,7 @@ from libs import (
 class DialogReservationBooking(QtWidgets.QDialog):
     # 初始化
     def __init__(self, parent=None, *args):
-        super(DialogReservationBooking, self).__init__(parent)
+        super().__init__(parent)
         self.parent = parent
         self.database = args[0]
         self.system_settings = args[1]
@@ -729,7 +729,7 @@ class DialogReservationBooking(QtWidgets.QDialog):
             SELECT * FROM reservation_table
             WHERE
                 (Doctor="{self.doctor}") AND
-                (Period = "{s限制elf.period}") AND
+                (Period = "{self.period}") AND
                 (Weekday = "{weekday_name}") AND
                 (ReserveNo IS NOT NULL) AND
                 (ReserveNo = {self.reserve_no})
