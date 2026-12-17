@@ -160,6 +160,8 @@ class PrintReceiptInsForm24:
             if tax_hint in ["", None]:
                 tax_hint = "本收據可為報稅憑證, 遺失恕不補發"
 
+        doctor_order = printer_utils.get_doctor_order_html(self.database, self.case_key)
+
         prescript_html = f"""
             <table style="border-collapse: collapse; border:1px #cccccc solid;" cellpadding="2" border="1">
                 <thead>
@@ -179,6 +181,7 @@ class PrintReceiptInsForm24:
             {additional_label}
             <br>適應症:{disease_name}<br>
             {warning}
+            {doctor_order}
         """
         if self.system_settings.field("費用收據不印處方") == "Y":
             prescript_html = ""

@@ -10410,3 +10410,24 @@ def get_blank_line(system_settings):
         return ""
 
     return "<br>" * blank_line + "."
+
+
+def get_doctor_order_html(database, case_key):
+    sql = """
+        SELECT Content FROM caseextend
+        WHERE
+            CaseKey = %s AND
+            ExtendType = '醫囑'
+        ORDER BY CaseExtendKey
+    """
+    rows = database.select_record(sql, (case_key,))
+
+    orders = [
+        html.escape(content).replace("\n", "<br>")
+        for row in rows
+        if (content := string_utils.xstr(row["Content"]).strip())
+    ]
+    if not orders:
+        return ""
+
+    return "<br>醫囑:" + "<br>".join(orders)

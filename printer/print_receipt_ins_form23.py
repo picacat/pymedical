@@ -233,6 +233,8 @@ class PrintReceiptInsForm23:
               <br>
             """
 
+        doctor_order = printer_utils.get_doctor_order_html(self.database, self.case_key)
+
         prescript_html = f"""
             <table style="border-collapse: collapse; border:1px #cccccc solid;" cellpadding="2" border="1">
               <thead>
@@ -250,6 +252,7 @@ class PrintReceiptInsForm23:
             <br><br>{instruction}
             {additional_label}
             {warning}
+            {doctor_order}
         """
 
         if self.system_settings.field("費用收據不印處方") == "Y":
