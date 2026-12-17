@@ -98,12 +98,12 @@ class DialogReservationBooking(QtWidgets.QDialog):
             "視訊初診預約",
             "特殊預約",
         ]
-        try:
-            reserve_type = self._get_reserve_type()
-            if reserve_type == "複診":
-                reserve_type_list = ["現場預約", "視訊預約", "特殊預約"]
-        except Exception:
-            pass
+        # try:
+        #     reserve_type = self._get_reserve_type()
+        #     if reserve_type == "複診":
+        #         reserve_type_list = ["現場預約", "視訊預約", "特殊預約"]
+        # except Exception:
+        #     pass
 
         ui_utils.set_combo_box(self.ui.comboBox_source, reserve_type_list)
 
