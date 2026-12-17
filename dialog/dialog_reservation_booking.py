@@ -185,6 +185,8 @@ class DialogReservationBooking(QtWidgets.QDialog):
             return
 
         reserve_key = self._save_reserve_record()
+        if reserve_key is None:
+            return
 
         if sender == self.ui.buttonBox.button(QDialogButtonBox.Yes):
             self._print_reservation_form(reserve_key)
