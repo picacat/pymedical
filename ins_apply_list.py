@@ -136,15 +136,59 @@ class InsApplyList(QtWidgets.QMainWindow):
         if col_no != 1:
             return
 
-        row_count = self.ui.tableWidget_ins_apply_list.rowCount()
-        for row_no in range(row_count):
-            try:
-                check_box = self.ui.tableWidget_ins_apply_list.cellWidget(
-                    row_no, col_no
-                )
-                check_box.setChecked(not check_box.isChecked())
-            except AttributeError:
+        for row_no in range(self.ui.tableWidget_ins_apply_list.rowCount()):
+            check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
+            if check_box is None:
                 continue
+
+            check_box.setChecked(not check_box.isChecked())
+            self._update_bookmark(row_no)
+
+    def _set_check_box(self, row_no, checked):
+        check_box = QtWidgets.QCheckBox()
+        check_box.setStyleSheet("padding-left: 20px")
+        check_box.setChecked(checked)
+        check_box.clicked.connect(self._check_box_clicked)
+
+        self.ui.tableWidget_ins_apply_list.setCellWidget(row_no, 1, check_box)
+
+    # 以 checkbox 的實際位置找列號, 不依賴 currentRow
+    def _check_box_clicked(self):
+        check_box = self.sender()
+        row_no = self.ui.tableWidget_ins_apply_list.indexAt(check_box.pos()).row()
+        if row_no < 0:
+            return
+
+        self._update_bookmark(row_no)
+
+    # F2註記按鈕
+    def _toggle_checkbox(self):
+        row_no = self.ui.tableWidget_ins_apply_list.currentRow()
+        if row_no < 0:
+            return
+
+        check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
+        check_box.setChecked(not check_box.isChecked())
+        self._update_bookmark(row_no)
+
+    # 註記
+    def _update_bookmark(self, row_no):
+        check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
+        ins_apply_key = self.ui.tableWidget_ins_apply_list.item(row_no, 0).text()
+
+        if check_box.isChecked():
+            bookmark_str = '"*"'
+            color = "blue"
+        else:
+            bookmark_str = "NULL"
+            color = "black"
+
+        for col_no in range(self.ui.tableWidget_ins_apply_list.columnCount()):
+            self.ui.tableWidget_ins_apply_list.item(row_no, col_no).setForeground(
+                QtGui.QColor(color)
+            )
+
+        self._update_bookmark_record(ins_apply_key, bookmark_str)
 
     def open_medical_record(self):
         ins_apply_key = self.table_widget_ins_apply_list.field_value(0)
@@ -360,26 +404,11 @@ class InsApplyList(QtWidgets.QMainWindow):
 
         self._set_check_box(row_no, checked)
 
-    def _set_check_box(self, row_no, checked):
-        check_box = QtWidgets.QCheckBox()
-        check_box.setStyleSheet("padding-left: 20px")
-        check_box.setChecked(checked)
-        check_box.clicked.connect(self._update_bookmark)
-
-        self.ui.tableWidget_ins_apply_list.setCellWidget(row_no, 1, check_box)
-
     def _set_row_color(self, row_no, color):
         for column_no in range(self.ui.tableWidget_ins_apply_list.columnCount()):
             self.ui.tableWidget_ins_apply_list.item(row_no, column_no).setForeground(
                 QtGui.QColor(color)
             )
-
-    # F2註記按鈕
-    def _toggle_checkbox(self):
-        row_no = self.ui.tableWidget_ins_apply_list.currentRow()
-        check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
-        check_box.setChecked(not check_box.isChecked())
-        self._update_bookmark()
 
     # 清除註記按鈕
     def _clear_bookmark(self):
@@ -398,26 +427,6 @@ class InsApplyList(QtWidgets.QMainWindow):
             check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
             check_box.setChecked(False)
             self._update_bookmark_record(ins_apply_key, "NULL")
-
-    # 註記
-    def _update_bookmark(self):
-        row_no = self.ui.tableWidget_ins_apply_list.currentRow()
-        check_box = self.ui.tableWidget_ins_apply_list.cellWidget(row_no, 1)
-        ins_apply_key = self.table_widget_ins_apply_list.field_value(0)
-
-        if check_box.isChecked():
-            bookmark_str = '"*"'
-            color = "blue"
-        else:
-            bookmark_str = "NULL"
-            color = "black"
-
-        for col_no in range(self.ui.tableWidget_ins_apply_list.columnCount()):
-            self.ui.tableWidget_ins_apply_list.item(row_no, col_no).setForeground(
-                QtGui.QColor(color)
-            )
-
-        self._update_bookmark_record(ins_apply_key, bookmark_str)
 
     def _update_bookmark_record(self, ins_apply_key, bookmark_str):
         sql = f"""
