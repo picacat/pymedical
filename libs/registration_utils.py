@@ -149,7 +149,7 @@ def get_last_reg_no(
     return reg_no_rows, number_utils.get_integer(last_reg_no)
 
 
-# 取得今日最後的診號
+# 取得今日最後的診號 2026-12-21
 def get_odd_seqauence(
     database, system_settings, start_date, end_date, period, room, doctor
 ):
@@ -171,15 +171,18 @@ def get_odd_seqauence(
     sql += " ORDER BY RegistNo DESC LIMIT 1"
     rows = database.select_record(sql)
 
-    if len(rows) <= 0:
-        reg_no = 0
-    else:
-        reg_no = number_utils.get_integer(rows[0]["RegistNo"])
+    # 不分班時整天連續給號，一律用早班起始號（與 get_last_reg_no 一致）
+    start_period = period if system_settings.field("分班") == "Y" else "早班"
+    start_no = number_utils.get_integer(system_settings.field(f"{start_period}起始號"))
 
-    if reg_no % 2 == 0:
-        reg_no += 1
+    if len(rows) <= 0:
+        reg_no = start_no
     else:
-        reg_no += 2
+        reg_no = number_utils.get_integer(rows[0]["RegistNo"]) + 1
+
+    reg_no = max(reg_no, start_no)  # 不得低於起始號
+    if reg_no % 2 == 0:  # 校正為單號
+        reg_no += 1
 
     return reg_no
 
