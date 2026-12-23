@@ -163,6 +163,24 @@ IC_CARD_READER_DELAY_MS = 500
 # 啟動畫面至少顯示的秒數 (載入時間已超過時不會再等待)
 SPLASH_MIN_SECONDS = 0.8
 
+# 有音效裝置但初始化失敗時, 經過多少秒才可以再試 (每次失敗最久會卡住畫面8秒)
+MIXER_RETRY_SECONDS = 60
+
+
+def has_audio_output():
+    """檢查 Windows 是否有可用的音效輸出裝置 (沒有喇叭或耳機時傳回 False).
+
+    沒有音效裝置時, mixer.init() 會重試8秒才失敗, 而且這段時間整個程式都會停住
+    (放到背景執行緒也一樣), 所以呼叫 mixer.init() 之前必須先檢查.
+    """
+    if sys.platform != "win32":
+        return True
+
+    try:
+        return ctypes.windll.winmm.waveOutGetNumDevs() > 0
+    except Exception:
+        return True  # 無法判斷時, 照原來的方式直接初始化
+
 
 class StartupTimer:
     """記錄啟動時每個步驟花費的秒數, 寫入 logs/pymedical.log."""
@@ -353,13 +371,14 @@ class PyMedical(QtWidgets.QMainWindow):
         self._beep_path = beep_file if os.path.exists(beep_file) else None
         self._beep_sound = None
         self._beep_channel = None
-        try:
-            mixer.pre_init(44100, -16, 2, 1024)  # buffer 調小，提示音延遲較低
-            mixer.init()
-            self._beep_sound = mixer.Sound(os.path.join(self.base_path, "icq.wav"))
-            self._beep_channel = mixer.Channel(1)  # 專用通道，完全不碰 mixer.music
-        except pygame.error as e:
-            system_utils.loggin_error("system_errors.log", f"音效裝置初始化失敗: {e}")
+        self._mixer_retry_time = 0.0  # 這個時間之前不再嘗試初始化
+
+        mixer.pre_init(44100, -16, 2, 1024)  # buffer 調小，提示音延遲較低
+        if not has_audio_output():
+            logging.warning("沒有偵測到音效輸出裝置, 略過音效初始化")
+            return
+
+        self._ensure_beep()
 
     def _init_statistics_dicts(self):
         self.statistics_dicts = {
@@ -2586,12 +2605,19 @@ class PyMedical(QtWidgets.QMainWindow):
 
         try:
             if not mixer.get_init():
-                mixer.init()
                 self._beep_sound = None  # 裝置換過, 舊的 Sound 已失效
+                if time.monotonic() < self._mixer_retry_time or not has_audio_output():
+                    return False
+
+                try:
+                    mixer.init()
+                except pygame.error:
+                    self._mixer_retry_time = time.monotonic() + MIXER_RETRY_SECONDS
+                    raise
 
             if self._beep_sound is None:
                 self._beep_sound = mixer.Sound(self._beep_path)
-                self._beep_channel = mixer.Channel(1)
+                self._beep_channel = mixer.Channel(1)  # 專用通道，完全不碰 mixer.music
         except pygame.error as e:
             system_utils.loggin_error("system_errors.log", f"提示音初始化失敗: {e}")
             self._beep_sound = None
