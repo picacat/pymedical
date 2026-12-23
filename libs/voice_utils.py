@@ -1,7 +1,9 @@
 # -*- coding: UTF-8 -*-
 
 import asyncio
+import ctypes
 import hashlib
+import logging
 import os
 import platform
 import queue
@@ -38,6 +40,22 @@ except ModuleNotFoundError:
     from pygame import mixer
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname("__file__")))
+
+
+def has_audio_output():
+    """檢查 Windows 是否有可用的音效輸出裝置 (沒有喇叭或耳機時傳回 False).
+
+    沒有音效裝置時, mixer.init() 會重試8秒才失敗, 而且這段時間整個程式都會停住
+    (放到背景執行緒也一樣), 所以呼叫 mixer.init() 之前必須先檢查.
+    主程式也有同樣的檢查, 修改時兩邊要一起核對.
+    """
+    if sys.platform != "win32":
+        return True
+
+    try:
+        return ctypes.windll.winmm.waveOutGetNumDevs() > 0
+    except Exception:
+        return True  # 無法判斷時, 照原來的方式直接初始化
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +320,10 @@ def _play_mp3(filename, volume=None):
     for attempt in range(2):
         try:
             if not mixer.get_init():
+                if not has_audio_output():
+                    logging.warning("沒有偵測到音效輸出裝置, 略過語音播報")
+                    return
+
                 mixer.init()
 
             mixer.music.load(filename)
@@ -360,6 +382,10 @@ def _tts_worker():
                 sentence, volume = item
             else:
                 sentence, volume = item, None
+
+            if not has_audio_output():  # 播不出來, 不必上網產生語音
+                logging.warning("沒有偵測到音效輸出裝置, 略過語音播報")
+                continue
 
             _tts_playing = True
             filename = _make_tts_mp3(sentence)
@@ -455,6 +481,9 @@ def speak_linux_thread(sentence, volume=None):
 
 
 def speak_win32(sentence, volume=None):
+    if not has_audio_output():
+        return
+
     # original_volume = save_volume()  # 保存原始音量
 
     with tempfile.NamedTemporaryFile(delete=True) as fp:
@@ -476,6 +505,9 @@ def speak_win32(sentence, volume=None):
 
 
 def speak_win32_thread(sentence, volume=None):
+    if not has_audio_output():
+        return
+
     def _play_audio():
         with tempfile.NamedTemporaryFile(delete=True) as fp:
             filename = f"{fp.name}.mp3"
@@ -506,6 +538,9 @@ def play_sound_file(filename, volume=None):
 
     try:
         if not mixer.get_init():
+            if not has_audio_output():
+                return
+
             mixer.init()
 
         mixer.music.load(filename)
