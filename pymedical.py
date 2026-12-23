@@ -10,6 +10,8 @@ import os
 import sys
 import time
 
+PROGRAM_START_TIME = time.perf_counter()  # 啟動計時起點, 必須在載入其他模組之前
+
 if sys.platform == "linux":
     os.environ["QT_QPA_PLATFORM"] = "xcb"
     os.environ["QT_IM_MODULE"] = "fcitx"
@@ -155,6 +157,69 @@ def collect_traceback(exctype, value, tb):
 
 BEEP_COOLDOWN_SECONDS = 3
 
+# 主畫面顯示後, 經過多少毫秒才啟動讀卡機 (讓畫面先繪製完成)
+IC_CARD_READER_DELAY_MS = 500
+
+# 啟動畫面至少顯示的秒數 (載入時間已超過時不會再等待)
+SPLASH_MIN_SECONDS = 0.8
+
+
+class StartupTimer:
+    """記錄啟動時每個步驟花費的秒數, 寫入 logs/pymedical.log."""
+
+    def __init__(self, start_time):
+        self._last_time = start_time
+        self._total = 0.0
+
+    def mark(self, step_name, count_in_total=True):
+        """記錄上一次 mark 到現在的秒數 (count_in_total=False: 等待使用者操作, 不列入合計)."""
+        now = time.perf_counter()
+        seconds = now - self._last_time
+        self._last_time = now
+        if count_in_total:
+            self._total += seconds
+
+        logging.info("[啟動計時] %s: %.2f 秒", step_name, seconds)
+
+    def log_total(self, title):
+        """記錄到目前為止的合計秒數."""
+        logging.info("[啟動計時] ===== %s: %.2f 秒 =====", title, self._total)
+
+
+startup_timer = StartupTimer(PROGRAM_START_TIME)
+
+
+class BulletinLoader(QtCore.QObject):
+    """在背景下載最新消息, 下載完成後以 signal 通知主畫面."""
+
+    loaded = QtCore.pyqtSignal(str)
+    failed = QtCore.pyqtSignal()
+
+    URL = "https://raw.githubusercontent.com/picacat/medical-announcements/refs/heads/main/bulletin.html"
+
+    def start(self):
+        """開始下載 (daemon: 關閉程式時不需要等待下載完成)."""
+        Thread(target=self._download, daemon=True).start()
+
+    # 在背景執行緒執行, 不可直接存取畫面元件
+    def _download(self):
+        try:
+            import ssl
+            import urllib.request
+
+            # 建立不檢查憑證的 context (對付舊系統 Win7 的關鍵)
+            context = ssl._create_unverified_context()
+            with urllib.request.urlopen(
+                self.URL, context=context, timeout=5
+            ) as response:
+                html = response.read().decode("utf-8")
+        except Exception as e:
+            logging.warning("公告抓取失敗: %s", e)
+            self.failed.emit()
+            return
+
+        self.loaded.emit(html)
+
 
 class PyMedical(QtWidgets.QMainWindow):
     """主程式."""
@@ -176,6 +241,7 @@ class PyMedical(QtWidgets.QMainWindow):
             config_file = None
 
         self._set_db(config_file)
+        startup_timer.mark("連線資料庫")
         if not self.database.connected():
             if self.splash is not None:
                 self.splash.finish(self)
@@ -218,7 +284,11 @@ class PyMedical(QtWidgets.QMainWindow):
             msg_box.addButton(QPushButton("確定"), QMessageBox.YesRole)
             msg_box.exec_()
 
+        startup_timer.mark("清除閒置連線")
+
         self.check_system_db()
+        startup_timer.mark("檢查資料表")
+
         self.system_settings = class_utils.get_system_settings(
             self.database, self.config_file
         )
@@ -238,19 +308,27 @@ class PyMedical(QtWidgets.QMainWindow):
             sys.exit(0)
 
         self.ui = None
+        startup_timer.mark("讀取系統設定")
 
         self._init_beep_sound()
         self._init_statistics_dicts()
+        startup_timer.mark("初始化音效")
 
         self._set_ui()
+        startup_timer.mark("載入主畫面")
+
         self._set_notification_server()
+        startup_timer.mark("啟動通知伺服器")
 
         self._set_signal()
         self._set_user_name()
 
         self.reset_wait()
         self._set_dealer()
+        startup_timer.mark("設定按鈕事件及候診名單歸零")
+
         voice_utils.cleanup_tts_cache()
+        startup_timer.mark("清除語音暫存檔")
 
     def _acquire_single_instance_lock(self):
         # 用院所名稱當 key, 讓不同院所 / 不同資料庫仍可各自獨立執行
@@ -649,33 +727,6 @@ class PyMedical(QtWidgets.QMainWindow):
             self.ui.textBrowser.hide()
             return
 
-        import ssl
-        import urllib.request
-
-        # 預設內容 (備援用)
-        html = "<html><body><p>正在載入最新消息...</p></body></html>"
-        url = "https://raw.githubusercontent.com/picacat/medical-announcements/refs/heads/main/bulletin.html"
-
-        try:
-            # 建立不檢查憑證的 context (對付舊系統 Win7 的關鍵)
-            context = ssl._create_unverified_context()
-
-            # 加入 timeout 確保網路不通時不會讓 HIS 啟動畫面卡死太久
-            with urllib.request.urlopen(url, context=context, timeout=5) as response:
-                html = response.read().decode("utf-8")
-        except Exception as e:
-            # --- 💡 關鍵備援邏輯 ---
-            # 如果網路抓不到最新的，再改讀本地的 bulletin.html 作為保險
-            print(f"公告抓取失敗: {e}")
-            bulletin_path = os.path.join(self.base_path, "html", "bulletin.html")
-            if os.path.exists(bulletin_path):
-                with open(bulletin_path, "r", encoding="utf-8") as f:
-                    html = f.read()
-            else:
-                html = (
-                    "<html><body>目前無法連線至公告伺服器，請檢查網路。</body></html>"
-                )
-
         # 設定 UI 效果
         shadow1 = QtWidgets.QGraphicsDropShadowEffect()
         shadow1.setBlurRadius(40)
@@ -683,8 +734,35 @@ class PyMedical(QtWidgets.QMainWindow):
         self.ui.textBrowser.setFrameStyle(QtWidgets.QFrame.NoFrame)
         self.ui.textBrowser.setGraphicsEffect(shadow1)
 
-        # 顯示最終內容
+        # 先顯示本機的公告, 不等待網路
+        self._has_local_bulletin = False
+        html = "<html><body><p>正在載入最新消息...</p></body></html>"
+        bulletin_path = os.path.join(self.base_path, "html", "bulletin.html")
+        try:
+            with open(bulletin_path, "r", encoding="utf-8") as f:
+                html = f.read()
+            self._has_local_bulletin = True
+        except (OSError, UnicodeDecodeError):
+            pass
+
         self.ui.textBrowser.setHtml(html)
+
+        # 在背景下載最新的公告, 下載完成後再更新畫面
+        self._bulletin_loader = BulletinLoader()
+        self._bulletin_loader.loaded.connect(self._on_bulletin_loaded)
+        self._bulletin_loader.failed.connect(self._on_bulletin_failed)
+        self._bulletin_loader.start()
+
+    def _on_bulletin_loaded(self, html):
+        self.ui.textBrowser.setHtml(html)
+
+    def _on_bulletin_failed(self):
+        if self._has_local_bulletin:  # 保留已顯示的本機公告
+            return
+
+        self.ui.textBrowser.setHtml(
+            "<html><body>目前無法連線至公告伺服器，請檢查網路。</body></html>"
+        )
 
     def set_plugin(self):
         """增加外掛程式."""
@@ -2128,6 +2206,40 @@ class PyMedical(QtWidgets.QMainWindow):
         if self.clinic_id in system_utils.UNAUTHORIZED_CLINIC_ID:
             self.ui.action_update.setEnabled(False)
 
+    def _get_user_permission_dict(self):
+        """一次讀入目前使用者的全部權限.
+
+        結果必須與 personnel_utils.get_permission 相同: 同一項權限有多筆時,
+        以 TimeStamp 最早的一筆為準; 找不到使用者或讀取失敗時視為沒有權限.
+        """
+        person_key = personnel_utils.get_person_field_value(
+            self.database, self.user_name, "PersonKey"
+        )
+        if person_key == "":
+            return {}
+
+        sql = f"""
+            SELECT ProgramName, PermissionItem, Permission FROM permission
+            WHERE
+                PersonKey = {person_key}
+            ORDER BY TimeStamp
+        """
+        try:
+            rows = self.database.select_record(sql)
+        except Exception:
+            logging.exception("讀取使用者權限失敗")
+            return {}
+
+        permission_dict = {}
+        for row in rows:
+            key = (
+                string_utils.xstr(row["ProgramName"]).rstrip(),
+                string_utils.xstr(row["PermissionItem"]).rstrip(),
+            )
+            permission_dict.setdefault(key, string_utils.xstr(row["Permission"]))
+
+        return permission_dict
+
     # 設定權限
     def set_permission(self):
         self._authorize_all_permission()
@@ -2346,7 +2458,10 @@ class PyMedical(QtWidgets.QMainWindow):
             else:
                 item.append(None)
 
+        permission_dict = self._get_user_permission_dict()
+
         for item in person_list:
+            program_name = string_utils.xstr(item[0])
             action_name = string_utils.xstr(item[1])
             action = item[2]
             if action is None:
@@ -2364,28 +2479,12 @@ class PyMedical(QtWidgets.QMainWindow):
                 "關閉設定",
                 "關閉系統作業",
             ]:
-                if (
-                    personnel_utils.get_permission(
-                        self.database,
-                        string_utils.xstr(item[0]),
-                        action_name,
-                        self.user_name,
-                    )
-                    == "Y"
-                ):
+                if permission_dict.get((program_name, action_name)) == "Y":
                     action.setEnabled(False)
 
                 continue
 
-            if (
-                personnel_utils.get_permission(
-                    self.database,
-                    string_utils.xstr(item[0]),
-                    action_name,
-                    self.user_name,
-                )
-                != "Y"
-            ):
+            if permission_dict.get((program_name, action_name)) != "Y":
                 if type(action) is list:
                     for act in action:
                         act.setEnabled(False)
@@ -2393,15 +2492,7 @@ class PyMedical(QtWidgets.QMainWindow):
                     action.setEnabled(False)
 
             ############################################## 例外狀況 ############################################################
-            if (
-                personnel_utils.get_permission(
-                    self.database,
-                    string_utils.xstr(item[0]),
-                    "輸入成方資料",
-                    self.user_name,
-                )
-                == "Y"
-            ):
+            if permission_dict.get((program_name, "輸入成方資料")) == "Y":
                 self.ui.pushButton_medicine.setEnabled(True)
 
         if self.system_settings.field("執行匯入全部資料庫") != "Y":
@@ -2676,6 +2767,15 @@ class PyMedical(QtWidgets.QMainWindow):
                 "請檢查讀卡機連接埠是否連接正確或驅動程式是否正確安裝",
             )
 
+    def activate_ic_card_reader_on_startup(self):
+        """啟動程式時啟動讀卡機, 並記錄花費的時間."""
+        start_time = time.perf_counter()
+        self.activate_ic_card_reader()
+        logging.info(
+            "[啟動計時] 啟動讀卡機 (主畫面顯示後, 不列入合計): %.2f 秒",
+            time.perf_counter() - start_time,
+        )
+
     def deactivate_ic_card_reader(self):
         if self.system_settings.field("使用讀卡機") == "N":
             return
@@ -2899,9 +2999,30 @@ def show_splash_screen():
         QtCore.Qt.black,
     )
     splash.show()
+
+    # 等作業系統真正顯示視窗後再繼續 (最多0.5秒), 否則畫面可能還沒畫出來就被後面的載入動作卡住
+    deadline = time.perf_counter() + 0.5
+    while time.perf_counter() < deadline:
+        QtWidgets.qApp.processEvents()
+        window = splash.windowHandle()
+        if window is not None and window.isExposed():
+            break
+        time.sleep(0.01)
+
+    splash.repaint()
     QtWidgets.qApp.processEvents()
+    splash.shown_time = time.perf_counter()
 
     return splash
+
+
+def close_splash_screen(splash):
+    """關閉啟動畫面, 顯示時間太短時補足到 SPLASH_MIN_SECONDS."""
+    while time.perf_counter() - splash.shown_time < SPLASH_MIN_SECONDS:
+        QtWidgets.qApp.processEvents()
+        time.sleep(0.01)
+
+    splash.close()
 
 
 def initialize_app(splash):
@@ -2911,9 +3032,14 @@ def initialize_app(splash):
     )
     check_db.check_database()
     del check_db
+    startup_timer.mark("檢查資料庫版本 (check_database)")
 
     py_medical.set_plugin()
-    splash.finish(py_medical)
+    startup_timer.mark("設定外掛程式")
+
+    # 不使用 splash.finish(py_medical): 主畫面此時尚未顯示, finish 每次都會空等 1 秒
+    close_splash_screen(splash)
+    startup_timer.mark("補足啟動畫面顯示時間")
 
     return py_medical
 
@@ -2922,7 +3048,11 @@ def handle_login(py_medical):
     login_dialog = module_utils.get_login(
         py_medical, py_medical.database, py_medical.system_settings
     )
+    startup_timer.mark("建立登入視窗")
+    startup_timer.log_total("登入視窗出現前合計")
+
     login_dialog.exec_()
+    startup_timer.mark("等待使用者登入 (不列入合計)", count_in_total=False)
     if not login_dialog.login_ok:
         login_dialog.deleteLater()
         py_medical.deleteLater()
@@ -2938,6 +3068,7 @@ def handle_login(py_medical):
 
 def setup_user_environment(py_medical, user_name, position):
     current_ip_address = system_utils.get_ip()
+    startup_timer.mark("取得本機IP")
 
     if user_name != "超級使用者":
         sys.excepthook = collect_traceback
@@ -2949,9 +3080,11 @@ def setup_user_environment(py_medical, user_name, position):
         statistics.start_statistics()
         py_medical.statistics_dicts = statistics.statistics_dicts
         del statistics
+        startup_timer.mark("醫師登入統計")
 
     if position in ["支援醫師"]:
         py_medical.notify_support_doctor(user_name)
+        startup_timer.mark("支援醫師報備檢查 (可能包含使用者操作時間)")
 
     py_medical.system_settings.post("使用者", user_name)
     py_medical.system_settings.post("使用者ip", current_ip_address)
@@ -2959,11 +3092,16 @@ def setup_user_environment(py_medical, user_name, position):
         "登入日期", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     )
     py_medical.refresh_status_bar()
+    startup_timer.mark("寫入登入資料")
+
     py_medical.set_permission()
     py_medical.set_unauthorized_permission()
     py_medical.set_root_permission()
+    startup_timer.mark("設定使用者權限")
+
     QtWidgets.qApp.processEvents()
     py_medical.set_treatment_list()
+    startup_timer.mark("讀取複雜針傷病名")
 
 
 def configure_main_window(py_medical, config):
@@ -2984,11 +3122,16 @@ def configure_main_window(py_medical, config):
         system_utils.center_window(py_medical)
         py_medical.show()
 
+    startup_timer.mark("顯示主畫面")
+
     if (
         py_medical.system_settings.field("自動開啟雲端安全模組主控台") == "Y"
         or py_medical.system_settings.field("讀卡機控制軟體版本") == "cshis6"
     ):
-        py_medical.activate_ic_card_reader()
+        # 等主畫面繪製完成後再啟動 (仍在主執行緒執行, 不可移到背景執行緒)
+        QtCore.QTimer.singleShot(
+            IC_CARD_READER_DELAY_MS, py_medical.activate_ic_card_reader_on_startup
+        )
 
 
 # 檢查港香蘭無效健保碼 2025-09-24
@@ -3094,6 +3237,8 @@ def setup_logging():
 # 主程式
 def main(config):
     setup_logging()
+    startup_timer.mark("載入程式模組")
+
     set_high_dpi_attributes()
     if sys.platform == "win32":
         set_windows_scale_factor()
@@ -3106,6 +3251,7 @@ def main(config):
 
     splash = show_splash_screen()
     check_smart_app_control()
+    startup_timer.mark("顯示啟動畫面")
 
     py_medical = initialize_app(splash)
     user_name, position = handle_login(py_medical)
@@ -3114,8 +3260,11 @@ def main(config):
 
     setup_user_environment(py_medical, user_name, position)
     check_invalid_ins_drug(py_medical)
+    startup_timer.mark("檢查無效健保碼")
+
     configure_main_window(py_medical, config)
     py_medical.start_flash()
+    startup_timer.log_total("登入前加登入後合計 (不含等待登入)")
     sys.exit(app.exec_())
 
 

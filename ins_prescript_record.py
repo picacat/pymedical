@@ -87,6 +87,14 @@ def get_cell_text(table_widget, row_no, col_no, default=""):
         return default
 
 
+# 2026-12 針灸複雜度等級 (索引 = 等級), 療程第二次以上不可高於首次的等級
+ACUPUNCTURE_LEVELS = [
+    ["一般針灸", "電針"],
+    ["中度複雜性針灸"],
+    ["高度複雜性針灸"],
+]
+
+
 # 輸入健保處方 2018.04.14.
 class InsPrescriptRecord(QtWidgets.QMainWindow):
     # 初始化
@@ -329,6 +337,97 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         except TypeError:
             return False
 
+    # 2026-12 一次查回所有處置的點數 (原本每個處置各查一次)
+    def _get_ins_fee_dict(self, ins_codes):
+        if len(ins_codes) <= 0:
+            return {}
+
+        sql = f"""
+            SELECT InsCode, Amount FROM charge_settings
+            WHERE
+                InsCode IN ({db_utils.in_placeholders(ins_codes)})
+        """
+        rows = self.database.select_record(sql, tuple(ins_codes))
+
+        fee_dict = {}
+        for row in rows:
+            # 同代碼有多筆時取第一筆, 比照原本的 rows[0]
+            fee_dict.setdefault(
+                string_utils.xstr(row["InsCode"]),
+                number_utils.get_integer(row["Amount"]),
+            )
+
+        return fee_dict
+
+    def _append_treatment_row(self, model, ins_code, treatment, fee):
+        ins_fee_item = QtGui.QStandardItem(string_utils.xstr(fee))
+        ins_fee_item.setTextAlignment(QtCore.Qt.AlignRight)
+        model.appendRow(
+            [
+                QtGui.QStandardItem(ins_code),
+                QtGui.QStandardItem(treatment),
+                ins_fee_item,
+            ]
+        )
+
+    # 2026-12 取得同療程首次的處置: 30天內, 同卡序, Continuance = 1
+    def _get_first_course_treatment(self):
+        sql = """
+            SELECT Treatment FROM cases
+            WHERE
+                PatientKey = %s AND
+                Card = %s AND
+                Continuance = 1 AND
+                CaseDate >= DATE_SUB(DATE(%s), INTERVAL 30 DAY) AND
+                CaseDate < %s
+            ORDER BY CaseDate DESC
+            LIMIT 1
+        """
+        params = (
+            self.parent.medical_record["PatientKey"],
+            self.parent.medical_record["Card"],
+            self.case_date,
+            self.case_date,
+        )
+        rows = self.database.select_record(sql, params)
+        if len(rows) <= 0:
+            return ""
+
+        return string_utils.xstr(rows[0]["Treatment"])
+
+    # 2026-12 療程第二次以上可選的處置, 回傳 None 代表不限制.
+    # 健保規定: 療程2-6次的傷科只能做一般傷科; 針灸複雜度不可高於首次.
+    def _get_course_allowed_treats(self, start_date):
+        if self.case_key is None or self.call_from in ["參考病歷"]:
+            return None
+
+        if self.course < 2:
+            return None
+
+        if start_date is None or start_date < nhi_utils.INS_TREAT_2021_DATE:
+            return None
+
+        first_treatment = self._get_first_course_treatment()
+        if first_treatment == "":  # 查不到首次的處置, 無從判斷上限
+            return None
+
+        primary_treatment, _ = case_utils.extract_treatment(first_treatment)
+        primary_treatment = primary_treatment or ""
+
+        level = 0
+        if any(x in primary_treatment for x in ["高度複雜性針灸", "高度針灸", "高針"]):
+            level = 2
+        elif any(
+            x in primary_treatment for x in ["中度複雜性針灸", "中度針灸", "中針"]
+        ):
+            level = 1
+
+        allowed_treats = ["一般傷科"]
+        for treats in ACUPUNCTURE_LEVELS[: level + 1]:
+            allowed_treats += treats
+
+        return allowed_treats
+
     def _get_treatment_model(self):
         if self.case_key is None:
             start_date = nhi_utils.INS_TREAT_2021_DATE
@@ -352,37 +451,37 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
                 self.parent.medical_record["Treatment"]
             )
 
+        hide_massage = self.no_massage == "Y" and "傷科" not in (
+            primary_treatment or ""
+        )
+        if self.course >= 2:
+            exclude_codes = nhi_utils.TREAT_COURSE_2_EXCLUDE
+        else:
+            exclude_codes = nhi_utils.TREAT_COURSE_1_EXCLUDE
+
+        allowed_treats = self._get_course_allowed_treats(start_date)
+
+        treat_items = []
         for treatment in ins_treat_list:
+            if allowed_treats is not None and treatment not in allowed_treats:
+                continue
+
             ins_code = nhi_utils.TREAT_DICT[treatment]
 
-            if self.no_massage == "Y":
-                if (
-                    primary_treatment in [None, ""]
-                    or primary_treatment not in [None, ""]
-                    and "傷科" not in primary_treatment
-                ) and ins_code[0] not in ["D"]:  # 非針灸不顯示
-                    continue
+            # 2026-12 舊制針灸代碼為 B41~B49, 原本只認 D 開頭會被一起濾掉
+            is_acupuncture = ins_code[0] == "D" or "B41" <= ins_code <= "B49"
+            if hide_massage and not is_acupuncture:  # 非針灸不顯示
+                continue
 
-            if self.course >= 2:
-                if ins_code in nhi_utils.TREAT_COURSE_2_EXCLUDE:
-                    continue
+            if ins_code in exclude_codes:
+                continue
 
-            else:
-                if ins_code in nhi_utils.TREAT_COURSE_1_EXCLUDE:
-                    continue
+            treat_items.append((ins_code, treatment))
 
-            sql = "SELECT Amount FROM charge_settings WHERE InsCode = %s"
-            rows = self.database.select_record(sql, (ins_code,))
-            fee = 0 if len(rows) <= 0 else number_utils.get_integer(rows[0]["Amount"])
-
-            ins_fee_item = QtGui.QStandardItem(string_utils.xstr(fee))
-            ins_fee_item.setTextAlignment(QtCore.Qt.AlignRight)
-            model.appendRow(
-                [
-                    QtGui.QStandardItem(ins_code),
-                    QtGui.QStandardItem(treatment),
-                    ins_fee_item,
-                ]
+        fee_dict = self._get_ins_fee_dict([ins_code for ins_code, _ in treat_items])
+        for ins_code, treatment in treat_items:
+            self._append_treatment_row(
+                model, ins_code, treatment, fee_dict.get(ins_code, 0)
             )
 
         model.setHeaderData(0, QtCore.Qt.Horizontal, "代碼")
@@ -2017,6 +2116,50 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         self._extract_treat()
         self._read_treat_prescript()
 
+    # 2026-12 已存的處置若不在清單內就補上
+    def _ensure_treatment_item(self, treatment):
+        if treatment in ["", None]:
+            return
+
+        combo_box = self.ui.comboBox_treatment
+        if combo_box.findText(treatment) != -1:
+            return
+
+        ins_code = nhi_utils.TREAT_DICT.get(treatment, "")
+        fee = self._get_ins_fee_dict([ins_code]).get(ins_code, 0)
+        self._append_treatment_row(combo_box.model(), ins_code, treatment, fee)
+        self._set_treatment_model_color(combo_box.model())
+
+    # 2026-12 拷貝來的針灸超過本次上限時, 降為清單內最高的等級
+    def _downgrade_treatment(self, treatment):
+        levels = ["高度複雜性針灸", "中度複雜性針灸", "一般針灸"]
+        if treatment not in levels:
+            return treatment
+
+        for name in levels[levels.index(treatment) :]:
+            if self.ui.comboBox_treatment.findText(name) != -1:
+                return name
+
+        return treatment
+
+    # 2026-12 拷貝後, 複雜性處置若已降為一般處置, 清除拷貝來的治療時間/開始/結束.
+    # 來源本來就是一般處置的不動 (一般針灸也可以自行填治療時間).
+    def _clear_treat_time_if_downgraded(self, source_treatment):
+        if not any(x in source_treatment for x in ["中度", "高度", "高針"]):
+            return
+
+        complicated_treats = [
+            *nhi_utils.COMPLICATED_ACUPUNCTURE_TREAT,
+            *nhi_utils.COMPLICATED_MASSAGE_TREAT,
+        ]
+        if (
+            self.ui.comboBox_treatment.currentText() in complicated_treats
+            or self.ui.comboBox_second_treatment.currentText() in complicated_treats
+        ):
+            return
+
+        self._clear_treat_time()
+
     # 2023-05-23
     def _extract_treat(self, treatment=None, drop_second_treatment=False):
         self.ui.comboBox_treatment.setCurrentIndex(0)
@@ -2042,6 +2185,14 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             index = self.ui.comboBox_treatment.findText("高度複雜性傷科")
             if index != -1:
                 self.ui.comboBox_treatment.removeItem(index)
+
+        # 2026-12 treatment 為 None 代表讀取本病歷: 已存的處置一定要保留在清單內,
+        # 否則 setCurrentText 會靜默失敗, 存檔時把處置清成空白.
+        # 拷貝來的處置則受清單規則限制, 超過上限就降級.
+        if treatment is None:
+            self._ensure_treatment_item(primary_treatment)
+        else:
+            primary_treatment = self._downgrade_treatment(primary_treatment)
 
         self.ui.comboBox_treatment.setCurrentText(primary_treatment)
         self.ui.comboBox_second_treatment.setCurrentText(secondary_treatment)
@@ -2692,6 +2843,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             self.ui.tableWidget_treat.setRowCount(0)
 
         treatment = string_utils.xstr(json_medical_record["Treatment"])
+        source_treatment = treatment
         start_date = case_utils.get_course_start_date(
             self.database,
             self.parent.medical_record["PatientKey"],
@@ -2716,6 +2868,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         else:
             treatment = case_utils.convert_old_treatment(treatment)
 
+        treatment = self._downgrade_treatment(treatment)
         self.ui.comboBox_treatment.setCurrentText(treatment)
 
         for row in json_rows:
@@ -2732,6 +2885,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             self.append_null_treat()
             self.append_treat(row)
 
+        self._clear_treat_time_if_downgraded(source_treatment)
         self.ui.tableWidget_treat.resizeRowsToContents()
 
     def _copy_medicine_from_json(self, backup_records_key, json_rows, medicine_set):
@@ -2836,6 +2990,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
 
         medical_record_row = json.loads(json_row["JSON"])["diagnostic"]
         treatment = medical_record_row["treatment"]
+        source_treatment = string_utils.xstr(treatment)
         start_date = case_utils.get_course_start_date(
             self.database,
             self.parent.medical_record["PatientKey"],
@@ -2860,6 +3015,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         else:
             treatment = case_utils.convert_old_treatment(treatment)
 
+        treatment = self._downgrade_treatment(treatment)
         self.ui.comboBox_treatment.setCurrentText(treatment)
 
         prescript_rows = json.loads(json_row["JSON"])["prescript"]
@@ -2871,6 +3027,7 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
             self.append_null_treat()
             self.append_treat_json(row)
 
+        self._clear_treat_time_if_downgraded(source_treatment)
         self.ui.tableWidget_treat.resizeRowsToContents()
 
     def append_medicine_json(self, json_row, dosage=None):
@@ -3119,8 +3276,8 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         if len(rows) <= 0:
             return
 
-        treatment = string_utils.xstr(rows[0]["Treatment"])
-        treatment = self._convert_treatment(treatment)
+        source_treatment = string_utils.xstr(rows[0]["Treatment"])
+        treatment = self._convert_treatment(source_treatment)
         self._extract_treat(
             treatment, drop_second_treatment=(self.no_merge_treat == "Y")
         )
@@ -3146,6 +3303,8 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
 
             self.append_null_treat()
             self.append_treat(row)
+
+        self._clear_treat_time_if_downgraded(source_treatment)
 
     def _replace_treat_time(self, rows, medicine_name, treatment):
         if self.diag_date is None:
@@ -3260,8 +3419,8 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         if len(rows) <= 0:
             return
 
-        treatment = string_utils.xstr(rows[0]["Treatment"])
-        treatment = self._convert_treatment(treatment)
+        source_treatment = string_utils.xstr(rows[0]["Treatment"])
+        treatment = self._convert_treatment(source_treatment)
         self._extract_treat(
             treatment, drop_second_treatment=(self.no_merge_treat == "Y")
         )
@@ -3281,6 +3440,8 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
 
             self.append_null_treat()
             self.append_treat(row)
+
+        self._clear_treat_time_if_downgraded(source_treatment)
 
     # 檢查複雜性針灸是否超過限量
     def _check_complicated_acupuncture_limit(self):
@@ -3566,39 +3727,24 @@ class InsPrescriptRecord(QtWidgets.QMainWindow):
         ins_treat_list = nhi_utils.MASSAGE_TREAT_2021 + nhi_utils.DISLOCATE_TREAT_2021
 
         # 2024-05-17 療程2-6次不可申報高度傷科 懷恩堂
+        # 2026-12 健保規定: 療程2-6次的傷科治療只能做一般傷科 (取消依案別放行的例外)
         if self.parent.tab_registration is not None:
             course = number_utils.get_integer(
                 self.parent.tab_registration.ui.comboBox_course.currentText()
             )
-            treat_type = (
-                self.parent.tab_registration.ui.comboBox_treat_type.currentText()
-            )
             if course >= 2:
-                # 2025-05-27 陳立德 支付標準不可申報中度複傷
-                if "中度傷科" in treat_type or "中度複雜性傷科" in treat_type:
-                    ins_treat_list = ["一般傷科", "中度複雜性傷科"]
-                elif "高度傷科" in treat_type or "高度複雜性傷科" in treat_type:
-                    ins_treat_list = ["一般傷科", "高度複雜性傷科"]
-                else:
-                    ins_treat_list = ["一般傷科"]
+                ins_treat_list = ["一般傷科"]
 
         model = QtGui.QStandardItemModel()
         model.appendRow(QtGui.QStandardItem(None))
 
-        for treatment in ins_treat_list:
-            ins_code = nhi_utils.TREAT_DICT[treatment]
-            sql = "SELECT Amount FROM charge_settings WHERE InsCode = %s"
-            rows = self.database.select_record(sql, (ins_code,))
-            fee = 0 if len(rows) <= 0 else number_utils.get_integer(rows[0]["Amount"])
-
-            ins_fee_item = QtGui.QStandardItem(string_utils.xstr(fee))
-            ins_fee_item.setTextAlignment(QtCore.Qt.AlignRight)
-            model.appendRow(
-                [
-                    QtGui.QStandardItem(ins_code),
-                    QtGui.QStandardItem(treatment),
-                    ins_fee_item,
-                ]
+        treat_items = [
+            (nhi_utils.TREAT_DICT[treatment], treatment) for treatment in ins_treat_list
+        ]
+        fee_dict = self._get_ins_fee_dict([ins_code for ins_code, _ in treat_items])
+        for ins_code, treatment in treat_items:
+            self._append_treatment_row(
+                model, ins_code, treatment, fee_dict.get(ins_code, 0)
             )
 
         model.setHeaderData(0, QtCore.Qt.Horizontal, "代碼")

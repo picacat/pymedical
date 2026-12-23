@@ -1,6 +1,7 @@
 """系統設定."""
 
 import json
+import logging
 import os
 
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -31,6 +32,14 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.database = args[0]
         self.system_settings = args[1]
         self.ui = None
+
+        self._collected = {}  # 畫面上的設定值
+        self._original = {}  # 讀取完成時畫面上的設定值, 存檔時只寫入有變動的設定
+        self._original_station_no = None
+        self._original_start_no = {}
+        self._original_bulletin = []
+        self._original_notice = []
+        self._default_dates = {}  # 尚未設定的日期, 畫面上的預設值
 
         self._set_ui()
         self._set_signal()
@@ -78,8 +87,13 @@ class DialogSystemSettings(QtWidgets.QDialog):
 
     # 設定信號
     def _set_signal(self):
+        # 先取消ui檔內的連結, 存檔成功後才關閉視窗
+        try:
+            self.ui.buttonBox.accepted.disconnect()
+        except TypeError:
+            pass
+
         self.ui.buttonBox.accepted.connect(self.button_accepted)
-        self.ui.buttonBox.rejected.connect(self.button_rejected)
         self.ui.spinBox_station_no.valueChanged.connect(self.spin_button_value_changed)
         self.ui.toolButton_emr_path.clicked.connect(self._get_emr_path)
         self.ui.toolButton_get_dir.clicked.connect(self._get_clinic_dir)
@@ -396,6 +410,20 @@ class DialogSystemSettings(QtWidgets.QDialog):
     ###################################################################################################################
     # 讀取設定檔
     def _read_settings(self):
+        ok_button = self.ui.buttonBox.button(QtWidgets.QDialogButtonBox.Ok)
+        try:
+            self.system_settings.reload()
+        except Exception:
+            logging.exception("讀取系統設定失敗")
+            ok_button.setEnabled(False)  # 避免把空白的畫面存回資料庫
+            system_utils.show_message_box(
+                QtWidgets.QMessageBox.Critical,
+                "讀取失敗",
+                '<font size="5" color="red"><b>無法讀取系統設定, 目前不能存檔.</b></font>',
+                "請檢查資料庫連線, 再按重新整理.",
+            )
+            return
+
         self._read_clinic_settings()
         self._read_charge_settings()
         self._read_regist_no_settings()
@@ -407,6 +435,58 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._read_station_list()
         self._read_bulletin()
         self._read_notice()
+
+        self._keep_original()
+        self._show_unshared_fields()
+        ok_button.setEnabled(True)
+
+    # 記錄讀取完成時的畫面內容
+    def _keep_original(self):
+        self._original = self._collect_settings()
+        if not self.ui.checkBox_new_opening.isChecked():
+            # 非新特約期間, 存檔時一律取消晶片讀卡機
+            self._original.pop("新特約期間使用晶片讀卡機", None)
+
+        self._original_station_no = self.ui.spinBox_station_no.value()
+        self._original_start_no = self._get_start_no_dict()
+        self._original_bulletin = self._get_table_rows(self.ui.tableWidget_bulletin, 2)
+        self._original_notice = self._get_table_rows(self.ui.tableWidget_notice, 1)
+
+    # 剛改為全院共用的設定, 各工作站原有的值不同時提醒
+    def _show_unshared_fields(self):
+        messages = []
+        for field_name in self.system_settings.get_unshared_fields():
+            sql = """
+                SELECT StationNo, Value FROM system_settings
+                WHERE
+                    StationNo > 0 AND
+                    Field = %s
+                ORDER BY StationNo, SystemSettingsKey
+            """
+            values = {}
+            for row in self.database.select_record(sql, (field_name,)):
+                value = string_utils.xstr(row["Value"])
+                values.setdefault(row["StationNo"], value)
+
+            if len(set(values.values())) <= 1:
+                continue
+
+            stations = ", ".join(
+                f"{station_no}號: {value or '未設定'}"
+                for station_no, value in values.items()
+            )
+            messages.append(f"{field_name} ({stations})")
+
+        if not messages:
+            return
+
+        system_utils.show_message_box(
+            QtWidgets.QMessageBox.Warning,
+            "全院共用設定",
+            "<h3>以下設定已改為全院共用, 各工作站原有的值不同:</h3>"
+            + "<br>".join(messages),
+            "請先核對畫面上的值, 按確定後全院都會使用畫面上的值.",
+        )
 
     # 讀取院所設定
     def _read_clinic_settings(self):
@@ -481,7 +561,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._set_date_edit(self.ui.dateEdit_ins_judge_init_date, "電子化抽審初診日期")
         self._set_date_edit(self.ui.dateEdit_new_init_date, "新診所初診日期")
 
-        self.ui.comboBox_division.setCurrentText(self.system_settings.field("健保業務"))
+        self._set_combo_text(self.ui.comboBox_division, "健保業務")
         self.ui.spinBox_dosage_limitation.setValue(
             number_utils.get_integer(self.system_settings.field("劑量上限"))
         )
@@ -502,7 +582,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.spinBox_ins_drug_fee_limitation.setValue(
             number_utils.get_integer(self.system_settings.field("健保用藥成本上限"))
         )
-        self.ui.comboBox_resource.setCurrentText(self.system_settings.field("資源類別"))
+        self._set_combo_text(self.ui.comboBox_resource, "資源類別")
 
         self.ui.spinBox_case_page_count.setValue(
             number_utils.get_integer(self.system_settings.field("病歷查詢一頁筆數"))
@@ -727,21 +807,11 @@ class DialogSystemSettings(QtWidgets.QDialog):
             number_utils.get_integer(self.system_settings.field("自費針傷抽成率"))
         )
 
-        self.ui.comboBox_ins_diag_rate_type.setCurrentText(
-            self.system_settings.field("診察費抽成類別")
-        )
-        self.ui.comboBox_ins_treat_rate_type.setCurrentText(
-            self.system_settings.field("診療費抽成類別")
-        )
-        self.ui.comboBox_self_drug_rate_type.setCurrentText(
-            self.system_settings.field("自費藥品抽成類別")
-        )
-        self.ui.comboBox_herb_rate_type.setCurrentText(
-            self.system_settings.field("自費水藥抽成類別")
-        )
-        self.ui.comboBox_self_treat_rate_type.setCurrentText(
-            self.system_settings.field("自費針傷抽成類別")
-        )
+        self._set_combo_text(self.ui.comboBox_ins_diag_rate_type, "診察費抽成類別")
+        self._set_combo_text(self.ui.comboBox_ins_treat_rate_type, "診療費抽成類別")
+        self._set_combo_text(self.ui.comboBox_self_drug_rate_type, "自費藥品抽成類別")
+        self._set_combo_text(self.ui.comboBox_herb_rate_type, "自費水藥抽成類別")
+        self._set_combo_text(self.ui.comboBox_self_treat_rate_type, "自費針傷抽成類別")
         self.ui.lineEdit_tc_massage_field_name.setText(
             self.system_settings.field("民俗調理欄位名稱")
         )
@@ -865,9 +935,9 @@ class DialogSystemSettings(QtWidgets.QDialog):
 
         for row_no, row in enumerate(rows):
             room = row["Field"].split("-")[1]
-            start_no_json = self.system_settings.field(f"{keyword}-{room}")
-            if start_no_json in ["", None]:
-                return
+            start_no_json = row["Value"]
+            if start_no_json in ["", None]:  # 空白的診別也要顯示
+                start_no_json = "{}"
 
             start_no_dict = json.loads(start_no_json)
             self.ui.tableWidget_start_no.setRowCount(
@@ -875,9 +945,9 @@ class DialogSystemSettings(QtWidgets.QDialog):
             )
             start_no_data = [
                 room,
-                start_no_dict["早班"],
-                start_no_dict["午班"],
-                start_no_dict["晚班"],
+                start_no_dict.get("早班", 0),
+                start_no_dict.get("午班", 0),
+                start_no_dict.get("晚班", 0),
             ]
             for col_no in range(len(start_no_data)):
                 item = QtWidgets.QTableWidgetItem()
@@ -1003,18 +1073,10 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.spinBox_count_per_page.setValue(
             number_utils.get_integer(self.system_settings.field("過去病歷一頁筆數"))
         )
-        self.ui.comboBox_medical_record_page.setCurrentText(
-            self.system_settings.field("病歷版面")
-        )
-        self.ui.comboBox_disease_layout.setCurrentText(
-            self.system_settings.field("病名版面")
-        )
-        self.ui.comboBox_led_port.setCurrentText(
-            self.system_settings.field("叫號燈連接埠")
-        )
-        self.ui.comboBox_scale_port.setCurrentText(
-            self.system_settings.field("電子秤連接埠")
-        )
+        self._set_combo_text(self.ui.comboBox_medical_record_page, "病歷版面")
+        self._set_combo_text(self.ui.comboBox_disease_layout, "病名版面")
+        self._set_combo_text(self.ui.comboBox_led_port, "叫號燈連接埠")
+        self._set_combo_text(self.ui.comboBox_scale_port, "電子秤連接埠")
 
         scale_time = self.system_settings.field("電子秤測重時間")
         if scale_time is None:
@@ -1107,12 +1169,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._set_check_box(
             self.ui.checkBox_symptom_auto_complete, "輸入主訴資料自動補全"
         )
-        self.ui.comboBox_disease_group.setCurrentText(
-            self.system_settings.field("病名詞庫預設類別")
-        )
-        self.ui.comboBox_default_treat_type.setCurrentText(
-            self.system_settings.field("預設就醫類別")
-        )
+        self._set_combo_text(self.ui.comboBox_disease_group, "病名詞庫預設類別")
+        self._set_combo_text(self.ui.comboBox_default_treat_type, "預設就醫類別")
 
         self.ui.spinBox_packages.setValue(
             number_utils.get_integer(self.system_settings.field("給藥包數"))
@@ -1120,9 +1178,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.spinBox_days.setValue(
             number_utils.get_integer(self.system_settings.field("給藥天數"))
         )
-        self.ui.comboBox_instruction.setCurrentText(
-            self.system_settings.field("用藥指示")
-        )
+        self._set_combo_text(self.ui.comboBox_instruction, "用藥指示")
         self._set_radio_button(
             [
                 self.ui.radioButton_dosage1,
@@ -1219,117 +1275,59 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.lineEdit_pulse10.setText(self.system_settings.field("脈象10"))
 
     def _read_printer_settings(self):
-        self.ui.comboBox_regist_print_mode.setCurrentText(
-            self.system_settings.field("列印門診掛號單")
+        self._set_combo_text(self.ui.comboBox_regist_print_mode, "列印門診掛號單")
+        self._set_combo_text(self.ui.comboBox_reservation_print_mode, "列印預約掛號單")
+        self._set_combo_text(
+            self.ui.comboBox_ins_prescript_print_mode, "列印健保處方箋"
         )
-        self.ui.comboBox_reservation_print_mode.setCurrentText(
-            self.system_settings.field("列印預約掛號單")
+        self._set_combo_text(
+            self.ui.comboBox_self_prescript_print_mode, "列印自費處方箋"
         )
-        self.ui.comboBox_ins_prescript_print_mode.setCurrentText(
-            self.system_settings.field("列印健保處方箋")
+        self._set_combo_text(
+            self.ui.comboBox_ins_receipt_print_mode, "列印健保醫療收據"
         )
-        self.ui.comboBox_self_prescript_print_mode.setCurrentText(
-            self.system_settings.field("列印自費處方箋")
+        self._set_combo_text(
+            self.ui.comboBox_self_receipt_print_mode, "列印自費醫療收據"
         )
-        self.ui.comboBox_ins_receipt_print_mode.setCurrentText(
-            self.system_settings.field("列印健保醫療收據")
-        )
-        self.ui.comboBox_self_receipt_print_mode.setCurrentText(
-            self.system_settings.field("列印自費醫療收據")
-        )
-        self.ui.comboBox_bag_print_mode.setCurrentText(
-            self.system_settings.field("列印藥袋")
-        )
-        self.ui.comboBox_massage_print_mode.setCurrentText(
-            self.system_settings.field("列印民俗調理單")
-        )
-        self.ui.comboBox_misc_print_mode.setCurrentText(
-            self.system_settings.field("列印其他收據")
-        )
-        self.ui.comboBox_misc2_print_mode.setCurrentText(
-            self.system_settings.field("列印其他收據2")
-        )
-        self.ui.comboBox_misc3_print_mode.setCurrentText(
-            self.system_settings.field("列印其他收據3")
-        )
+        self._set_combo_text(self.ui.comboBox_bag_print_mode, "列印藥袋")
+        self._set_combo_text(self.ui.comboBox_massage_print_mode, "列印民俗調理單")
+        self._set_combo_text(self.ui.comboBox_misc_print_mode, "列印其他收據")
+        self._set_combo_text(self.ui.comboBox_misc2_print_mode, "列印其他收據2")
+        self._set_combo_text(self.ui.comboBox_misc3_print_mode, "列印其他收據3")
 
-        self.ui.comboBox_regist_form.setCurrentText(
-            self.system_settings.field("門診掛號單格式")
-        )
-        self.ui.comboBox_reservation_form.setCurrentText(
-            self.system_settings.field("預約掛號單格式")
-        )
-        self.ui.comboBox_ins_prescript_form.setCurrentText(
-            self.system_settings.field("健保處方箋格式")
-        )
-        self.ui.comboBox_self_prescript_form.setCurrentText(
-            self.system_settings.field("自費處方箋格式")
-        )
-        self.ui.comboBox_ins_receipt_form.setCurrentText(
-            self.system_settings.field("健保醫療收據格式")
-        )
-        self.ui.comboBox_self_receipt_form.setCurrentText(
-            self.system_settings.field("自費醫療收據格式")
-        )
-        self.ui.comboBox_bag_form.setCurrentText(self.system_settings.field("藥袋格式"))
-        self.ui.comboBox_massage_form.setCurrentText(
-            self.system_settings.field("民俗調理單格式")
-        )
-        self.ui.comboBox_misc_form.setCurrentText(
-            self.system_settings.field("其他收據格式")
-        )
-        self.ui.comboBox_misc2_form.setCurrentText(
-            self.system_settings.field("其他收據2格式")
-        )
-        self.ui.comboBox_misc3_form.setCurrentText(
-            self.system_settings.field("其他收據3格式")
-        )
+        self._set_combo_text(self.ui.comboBox_regist_form, "門診掛號單格式")
+        self._set_combo_text(self.ui.comboBox_reservation_form, "預約掛號單格式")
+        self._set_combo_text(self.ui.comboBox_ins_prescript_form, "健保處方箋格式")
+        self._set_combo_text(self.ui.comboBox_self_prescript_form, "自費處方箋格式")
+        self._set_combo_text(self.ui.comboBox_ins_receipt_form, "健保醫療收據格式")
+        self._set_combo_text(self.ui.comboBox_self_receipt_form, "自費醫療收據格式")
+        self._set_combo_text(self.ui.comboBox_bag_form, "藥袋格式")
+        self._set_combo_text(self.ui.comboBox_massage_form, "民俗調理單格式")
+        self._set_combo_text(self.ui.comboBox_misc_form, "其他收據格式")
+        self._set_combo_text(self.ui.comboBox_misc2_form, "其他收據2格式")
+        self._set_combo_text(self.ui.comboBox_misc3_form, "其他收據3格式")
 
-        self.ui.comboBox_regist_printer.setCurrentText(
-            self.system_settings.field("門診掛號單印表機")
+        self._set_combo_text(self.ui.comboBox_regist_printer, "門診掛號單印表機")
+        self._set_combo_text(self.ui.comboBox_reservation_printer, "預約掛號單印表機")
+        self._set_combo_text(self.ui.comboBox_ins_prescript_printer, "健保處方箋印表機")
+        self._set_combo_text(
+            self.ui.comboBox_self_prescript_printer, "自費處方箋印表機"
         )
-        self.ui.comboBox_reservation_printer.setCurrentText(
-            self.system_settings.field("預約掛號單印表機")
+        self._set_combo_text(self.ui.comboBox_ins_receipt_printer, "健保醫療收據印表機")
+        self._set_combo_text(
+            self.ui.comboBox_self_receipt_printer, "自費醫療收據印表機"
         )
-        self.ui.comboBox_ins_prescript_printer.setCurrentText(
-            self.system_settings.field("健保處方箋印表機")
-        )
-        self.ui.comboBox_self_prescript_printer.setCurrentText(
-            self.system_settings.field("自費處方箋印表機")
-        )
-        self.ui.comboBox_ins_receipt_printer.setCurrentText(
-            self.system_settings.field("健保醫療收據印表機")
-        )
-        self.ui.comboBox_self_receipt_printer.setCurrentText(
-            self.system_settings.field("自費醫療收據印表機")
-        )
-        self.ui.comboBox_bag_printer.setCurrentText(
-            self.system_settings.field("藥袋印表機")
-        )
-        self.ui.comboBox_massage_printer.setCurrentText(
-            self.system_settings.field("民俗調理單印表機")
-        )
-        self.ui.comboBox_massage_printer2.setCurrentText(
-            self.system_settings.field("民俗調理單印表機2")
-        )
-        self.ui.comboBox_misc_printer.setCurrentText(
-            self.system_settings.field("其他收據印表機")
-        )
-        self.ui.comboBox_misc2_printer.setCurrentText(
-            self.system_settings.field("其他收據2印表機")
-        )
-        self.ui.comboBox_misc3_printer.setCurrentText(
-            self.system_settings.field("其他收據3印表機")
-        )
+        self._set_combo_text(self.ui.comboBox_bag_printer, "藥袋印表機")
+        self._set_combo_text(self.ui.comboBox_massage_printer, "民俗調理單印表機")
+        self._set_combo_text(self.ui.comboBox_massage_printer2, "民俗調理單印表機2")
+        self._set_combo_text(self.ui.comboBox_misc_printer, "其他收據印表機")
+        self._set_combo_text(self.ui.comboBox_misc2_printer, "其他收據2印表機")
+        self._set_combo_text(self.ui.comboBox_misc3_printer, "其他收據3印表機")
 
-        self.ui.comboBox_report_print_mode.setCurrentText(
-            self.system_settings.field("列印報表")
-        )
-        self.ui.comboBox_report_printer.setCurrentText(
-            self.system_settings.field("報表印表機")
-        )
-        self.ui.comboBox_report_printer_paper_size.setCurrentText(
-            self.system_settings.field("報表印表機紙張大小")
+        self._set_combo_text(self.ui.comboBox_report_print_mode, "列印報表")
+        self._set_combo_text(self.ui.comboBox_report_printer, "報表印表機")
+        self._set_combo_text(
+            self.ui.comboBox_report_printer_paper_size, "報表印表機紙張大小"
         )
 
         self.ui.lineEdit_certificate_payment_title.setText(
@@ -1448,11 +1446,11 @@ class DialogSystemSettings(QtWidgets.QDialog):
             number_utils.get_float(self.system_settings.field("自費醫療收據長度"))
         )
 
-        self.ui.comboBox_ins_receipt_size_unit.setCurrentText(
-            self.system_settings.field("健保醫療收據尺寸單位")
+        self._set_combo_text(
+            self.ui.comboBox_ins_receipt_size_unit, "健保醫療收據尺寸單位"
         )
-        self.ui.comboBox_self_receipt_size_unit.setCurrentText(
-            self.system_settings.field("自費醫療收據尺寸單位")
+        self._set_combo_text(
+            self.ui.comboBox_self_receipt_size_unit, "自費醫療收據尺寸單位"
         )
 
         self.ui.doubleSpinBox_ins_receipt_left_margin.setValue(
@@ -1461,8 +1459,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.doubleSpinBox_ins_receipt_top_margin.setValue(
             number_utils.get_float(self.system_settings.field("健保醫療收據上邊界"))
         )
-        self.ui.comboBox_ins_receipt_margin_unit.setCurrentText(
-            self.system_settings.field("健保醫療收據邊界單位")
+        self._set_combo_text(
+            self.ui.comboBox_ins_receipt_margin_unit, "健保醫療收據邊界單位"
         )
 
         self.ui.doubleSpinBox_self_receipt_left_margin.setValue(
@@ -1471,8 +1469,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.doubleSpinBox_self_receipt_top_margin.setValue(
             number_utils.get_float(self.system_settings.field("自費醫療收據上邊界"))
         )
-        self.ui.comboBox_self_receipt_margin_unit.setCurrentText(
-            self.system_settings.field("自費醫療收據邊界單位")
+        self._set_combo_text(
+            self.ui.comboBox_self_receipt_margin_unit, "自費醫療收據邊界單位"
         )
 
         self.ui.spinBox_symptom_count.setValue(
@@ -1608,8 +1606,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
             number_utils.get_integer(self.system_settings.field("工作站編號"))
         )
         self.ui.lineEdit_position.setText(self.system_settings.field("工作站位置"))
-        self.ui.comboBox_theme.setCurrentText(self.system_settings.field("外觀主題"))
-        self.ui.comboBox_color.setCurrentText(self.system_settings.field("外觀顏色"))
+        self._set_combo_text(self.ui.comboBox_theme, "外觀主題")
+        self._set_combo_text(self.ui.comboBox_color, "外觀顏色")
 
         font_size = self._get_css_font_size()
         self.ui.spinBox_font_size.setValue(font_size)
@@ -1672,8 +1670,10 @@ class DialogSystemSettings(QtWidgets.QDialog):
         )
 
     ###################################################################################################################
-    # 設定檔存檔
-    def _save_settings(self):
+    # 取得畫面上全部的設定值 (不寫入資料庫)
+    def _collect_settings(self):
+        self._collected = {}
+
         self._save_clinic_settings()
         self._save_charge_settings()
         self._save_regist_no_settings()
@@ -1683,24 +1683,71 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_reader_settings()
         self._save_misc()
 
+        return self._collected
+
+    # 記錄畫面上的設定值, 由_save_settings統一寫入
+    def _post(self, field, value):
+        self._collected[field] = value
+
+    # 設定檔存檔
+    def _save_settings(self):
+        self.system_settings.reload()
+        unshared_fields = self.system_settings.get_unshared_fields()
+
+        changed_settings = {
+            field: value
+            for field, value in self._collect_settings().items()
+            if self._is_need_save(field, value, unshared_fields)
+        }
+        for field, value in changed_settings.items():
+            self.system_settings.post(field, value)
+
+        self._save_start_no()
+        self._save_bulletin()
+        self._save_notice()
+        self._save_font_size()
+        self._save_font_weight()
         self._adjust_settings()
+        self.system_settings.reload()
+
+        # 工作站編號最後才寫入, 重新啟動程式後生效
+        station_no = self.ui.spinBox_station_no.value()
+        if station_no != self._original_station_no:
+            self.system_settings.post("工作站編號", str(station_no))
+
+    # 只寫入有變動的設定, 避免覆蓋其他工作站剛儲存的設定
+    def _is_need_save(self, field, value, unshared_fields):
+        if value is None:
+            return False
+
+        if field not in self._original or value != self._original[field]:
+            return True
+
+        if field in self._default_dates:  # 尚未設定的日期, 沒有更改就不寫入
+            return False
+
+        if field in unshared_fields:
+            return True
+
+        # 尚未設定的項目, 寫入畫面上的預設值
+        return self.system_settings.field(field) in ["", None] and value != ""
 
     # 寫入院所設定
     def _save_clinic_settings(self):
-        self.system_settings.post("院所名稱", self.ui.lineEdit_clinic_name.text())
-        self.system_settings.post("院所代號", self.ui.lineEdit_clinic_id.text())
-        self.system_settings.post("統一編號", self.ui.lineEdit_invoice_no.text())
-        self.system_settings.post("負責醫師", self.ui.lineEdit_owner.text())
-        self.system_settings.post("醫師證號", self.ui.lineEdit_owner_cert.text())
-        self.system_settings.post("開業證號", self.ui.lineEdit_clinic_cert.text())
-        self.system_settings.post("院所電話", self.ui.lineEdit_telephone.text())
-        self.system_settings.post("院所地址", self.ui.lineEdit_address.text())
-        self.system_settings.post("電子郵件", self.ui.lineEdit_email.text())
-        self.system_settings.post("早班時間", self.ui.lineEdit_period1.text())
-        self.system_settings.post("午班時間", self.ui.lineEdit_period2.text())
-        self.system_settings.post("晚班時間", self.ui.lineEdit_period3.text())
-        self.system_settings.post("護士人數", self.ui.spinBox_nurse.value())
-        self.system_settings.post("藥師人數", self.ui.spinBox_pharmacist.value())
+        self._post("院所名稱", self.ui.lineEdit_clinic_name.text())
+        self._post("院所代號", self.ui.lineEdit_clinic_id.text())
+        self._post("統一編號", self.ui.lineEdit_invoice_no.text())
+        self._post("負責醫師", self.ui.lineEdit_owner.text())
+        self._post("醫師證號", self.ui.lineEdit_owner_cert.text())
+        self._post("開業證號", self.ui.lineEdit_clinic_cert.text())
+        self._post("院所電話", self.ui.lineEdit_telephone.text())
+        self._post("院所地址", self.ui.lineEdit_address.text())
+        self._post("電子郵件", self.ui.lineEdit_email.text())
+        self._post("早班時間", self.ui.lineEdit_period1.text())
+        self._post("午班時間", self.ui.lineEdit_period2.text())
+        self._post("晚班時間", self.ui.lineEdit_period3.text())
+        self._post("護士人數", self.ui.spinBox_nurse.value())
+        self._post("藥師人數", self.ui.spinBox_pharmacist.value())
         self._save_check_box(self.ui.checkBox_pharmacy_fee, "申報藥事服務費")
         self._save_check_box(self.ui.checkBox_init_fee, "申報初診照護")
         self._save_check_box(self.ui.checkBox_new_opening, "新特約期間")
@@ -1748,30 +1795,20 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_date_edit(self.ui.dateEdit_ins_judge_init_date, "電子化抽審初診日期")
         self._save_date_edit(self.ui.dateEdit_new_init_date, "新診所初診日期")
 
-        self.system_settings.post("健保業務", self.ui.comboBox_division.currentText())
-        self.system_settings.post("劑量上限", self.ui.spinBox_dosage_limitation.value())
-        self.system_settings.post(
+        self._post("健保業務", self.ui.comboBox_division.currentText())
+        self._post("劑量上限", self.ui.spinBox_dosage_limitation.value())
+        self._post(
             "包藥機劑量上限", self.ui.doubleSpinBox_powder_divider_limitation.value()
         )
-        self.system_settings.post("最低劑量", self.ui.spinBox_dosage_minimum.value())
-        self.system_settings.post(
-            "6歲以下最低劑量", self.ui.spinBox_dosage_minimum2.value()
-        )
-        self.system_settings.post(
-            "預設空白自費頁", self.ui.spinBox_default_self_prescript_tab.value()
-        )
+        self._post("最低劑量", self.ui.spinBox_dosage_minimum.value())
+        self._post("6歲以下最低劑量", self.ui.spinBox_dosage_minimum2.value())
+        self._post("預設空白自費頁", self.ui.spinBox_default_self_prescript_tab.value())
 
-        self.system_settings.post(
-            "健保用藥成本上限", self.ui.spinBox_ins_drug_fee_limitation.value()
-        )
-        self.system_settings.post(
-            "病歷查詢一頁筆數", self.ui.spinBox_case_page_count.value()
-        )
-        self.system_settings.post("資源類別", self.ui.comboBox_resource.currentText())
-        self.system_settings.post("巡迴區域", self.ui.comboBox_tour_area.currentText())
-        self.system_settings.post(
-            "矯正機關", self.ui.comboBox_correction_area.currentText()
-        )
+        self._post("健保用藥成本上限", self.ui.spinBox_ins_drug_fee_limitation.value())
+        self._post("病歷查詢一頁筆數", self.ui.spinBox_case_page_count.value())
+        self._post("資源類別", self.ui.comboBox_resource.currentText())
+        self._post("巡迴區域", self.ui.comboBox_tour_area.currentText())
+        self._post("矯正機關", self.ui.comboBox_correction_area.currentText())
         self._save_radio_button(
             [
                 self.ui.radioButton_reg_normal,
@@ -1839,11 +1876,9 @@ class DialogSystemSettings(QtWidgets.QDialog):
             "內科同病名超過3次存檔",
         )
 
-        self.system_settings.post("檢驗所伺服器", self.ui.lineEdit_exam_url.text())
-        self.system_settings.post(
-            "檢驗所用戶代碼", self.ui.lineEdit_exam_login_id.text()
-        )
-        self.system_settings.post("檢驗所密碼", self.ui.lineEdit_exam_login_pwd.text())
+        self._post("檢驗所伺服器", self.ui.lineEdit_exam_url.text())
+        self._post("檢驗所用戶代碼", self.ui.lineEdit_exam_login_id.text())
+        self._post("檢驗所密碼", self.ui.lineEdit_exam_login_pwd.text())
 
         self._save_check_box(self.ui.checkBox_course_disease, "療程不同病名不能存檔")
         self._save_check_box(
@@ -1869,46 +1904,38 @@ class DialogSystemSettings(QtWidgets.QDialog):
             "病歷查詢日期排序",
         )
 
-        self.system_settings.post(
+        self._post(
             "預設中度複雜性針灸治療時間",
             self.ui.spinBox_moderate_acupuncture_time.value(),
         )
-        self.system_settings.post(
+        self._post(
             "預設高度複雜性針灸治療時間",
             self.ui.spinBox_highly_acupuncture_time.value(),
         )
-        self.system_settings.post(
+        self._post(
             "預設中度複雜性傷科治療時間", self.ui.spinBox_moderate_massage_time.value()
         )
-        self.system_settings.post(
+        self._post(
             "預設高度複雜性傷科治療時間", self.ui.spinBox_highly_massage_time.value()
         )
-        self.system_settings.post(
-            "最少針灸穴道數", self.ui.spinBox_min_acupuncture_points.value()
-        )
+        self._post("最少針灸穴道數", self.ui.spinBox_min_acupuncture_points.value())
 
-        self.system_settings.post(
-            "民俗調理單地址", self.ui.lineEdit_print_massage_address.text()
-        )
-        self.system_settings.post(
-            "民俗調理單備註", self.ui.lineEdit_print_massage_remark.text()
-        )
-        self.system_settings.post(
-            "虛擬健保卡授權憑證", self.ui.lineEdit_vhc_token.text()
-        )
+        self._post("民俗調理單地址", self.ui.lineEdit_print_massage_address.text())
+        self._post("民俗調理單備註", self.ui.lineEdit_print_massage_remark.text())
+        self._post("虛擬健保卡授權憑證", self.ui.lineEdit_vhc_token.text())
         self._save_check_box(self.ui.checkBox_alleypin, "alleypin")
-        self.system_settings.post("appID", self.ui.lineEdit_app_id.text())
-        self.system_settings.post("secret", self.ui.lineEdit_secret.text())
-        self.system_settings.post("webhook", self.ui.lineEdit_webhook.text())
+        self._post("appID", self.ui.lineEdit_app_id.text())
+        self._post("secret", self.ui.lineEdit_secret.text())
+        self._post("webhook", self.ui.lineEdit_webhook.text())
 
         self._save_check_box(self.ui.checkBox_hainachuan, "hainachuan")
         self._save_check_box(self.ui.checkBox_sync_seq_number, "線上看診號同步")
         self._save_check_box(
             self.ui.checkBox_sync_all_seq_number, "廣播叫號同步所有線上看診號"
         )
-        self.system_settings.post("webservice", self.ui.lineEdit_webservice.text())
-        self.system_settings.post("預約網站後台帳號", self.ui.lineEdit_username.text())
-        self.system_settings.post("預約網站後台密碼", self.ui.lineEdit_password.text())
+        self._post("webservice", self.ui.lineEdit_webservice.text())
+        self._post("預約網站後台帳號", self.ui.lineEdit_username.text())
+        self._post("預約網站後台密碼", self.ui.lineEdit_password.text())
 
     # 讀取自費設定
     def _save_charge_settings(self):
@@ -1955,48 +1982,32 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(self.ui.checkBox_sync_drug_price, "拷貝處方藥價更新")
         self._save_check_box(self.ui.checkBox_charge_by_kiosk, "在掛號機批價繳費")
 
-        self.system_settings.post("診察費抽成率", self.ui.spinBox_ins_diag_rate.value())
-        self.system_settings.post(
-            "診療費抽成率", self.ui.spinBox_ins_treat_rate.value()
-        )
-        self.system_settings.post(
-            "自費藥品抽成率", self.ui.spinBox_self_drug_rate.value()
-        )
-        self.system_settings.post("自費水藥抽成率", self.ui.spinBox_herb_rate.value())
-        self.system_settings.post(
-            "自費針傷抽成率", self.ui.spinBox_self_treat_rate.value()
-        )
+        self._post("診察費抽成率", self.ui.spinBox_ins_diag_rate.value())
+        self._post("診療費抽成率", self.ui.spinBox_ins_treat_rate.value())
+        self._post("自費藥品抽成率", self.ui.spinBox_self_drug_rate.value())
+        self._post("自費水藥抽成率", self.ui.spinBox_herb_rate.value())
+        self._post("自費針傷抽成率", self.ui.spinBox_self_treat_rate.value())
 
-        self.system_settings.post(
-            "診察費抽成類別", self.ui.comboBox_ins_diag_rate_type.currentText()
-        )
-        self.system_settings.post(
-            "診療費抽成類別", self.ui.comboBox_ins_treat_rate_type.currentText()
-        )
-        self.system_settings.post(
+        self._post("診察費抽成類別", self.ui.comboBox_ins_diag_rate_type.currentText())
+        self._post("診療費抽成類別", self.ui.comboBox_ins_treat_rate_type.currentText())
+        self._post(
             "自費藥品抽成類別", self.ui.comboBox_self_drug_rate_type.currentText()
         )
-        self.system_settings.post(
-            "自費水藥抽成類別", self.ui.comboBox_herb_rate_type.currentText()
-        )
-        self.system_settings.post(
+        self._post("自費水藥抽成類別", self.ui.comboBox_herb_rate_type.currentText())
+        self._post(
             "自費針傷抽成類別", self.ui.comboBox_self_treat_rate_type.currentText()
         )
-        self.system_settings.post(
-            "民俗調理欄位名稱", self.ui.lineEdit_tc_massage_field_name.text()
-        )
+        self._post("民俗調理欄位名稱", self.ui.lineEdit_tc_massage_field_name.text())
 
     # 寫入診號控制
     def _save_regist_no_settings(self):
         self._save_check_box(self.ui.checkBox_period_reset, "分班")
         self._save_check_box(self.ui.checkBox_room_reset, "分診")
-        self.system_settings.post("早班起始號", self.ui.spinBox_start_no1.value())
-        self.system_settings.post("午班起始號", self.ui.spinBox_start_no2.value())
-        self.system_settings.post("晚班起始號", self.ui.spinBox_start_no3.value())
-        self.system_settings.post("領藥起始號", self.ui.spinBox_start_drug_no.value())
-        self.system_settings.post(
-            "診號累加器最大號", self.ui.spinBox_max_regist_no.value()
-        )
+        self._post("早班起始號", self.ui.spinBox_start_no1.value())
+        self._post("午班起始號", self.ui.spinBox_start_no2.value())
+        self._post("晚班起始號", self.ui.spinBox_start_no3.value())
+        self._post("領藥起始號", self.ui.spinBox_start_drug_no.value())
+        self._post("診號累加器最大號", self.ui.spinBox_max_regist_no.value())
         self._save_radio_button(
             [
                 self.ui.radioButton_consecutive,
@@ -2060,96 +2071,107 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(self.ui.checkBox_show_late_number, "預約過號顯示過號序號")
         self._save_check_box(self.ui.checkBox_show_remain, "預約班表顯示剩餘次數")
 
-        self.system_settings.post(
-            "預約次數限制", self.ui.spinBox_reservation_limit.value()
-        )
-        self.system_settings.post("爽約次數", self.ui.spinBox_absent.value())
-        self.system_settings.post(
-            "爽約期間", self.ui.spinBox_reservation_period.value()
-        )
-        self.system_settings.post("還卡期限", self.ui.spinBox_return_card_days.value())
-        self.system_settings.post(
-            "網路預約開放週數", self.ui.spinBox_max_reserve_weeks.value()
-        )
-        self.system_settings.post("未回診天數", self.ui.spinBox_no_return_days.value())
+        self._post("預約次數限制", self.ui.spinBox_reservation_limit.value())
+        self._post("爽約次數", self.ui.spinBox_absent.value())
+        self._post("爽約期間", self.ui.spinBox_reservation_period.value())
+        self._post("還卡期限", self.ui.spinBox_return_card_days.value())
+        self._post("網路預約開放週數", self.ui.spinBox_max_reserve_weeks.value())
+        self._post("未回診天數", self.ui.spinBox_no_return_days.value())
 
         self._save_kiosk_disable_time()
-        self._save_start_no()
 
     def _save_kiosk_disable_time(self):
-        self.system_settings.post(
+        self._post(
             "早班停止掛號開始時間", self.ui.timeEdit_period11.time().toString("hh:mm")
         )
-        self.system_settings.post(
+        self._post(
             "早班停止掛號結束時間", self.ui.timeEdit_period12.time().toString("hh:mm")
         )
-        self.system_settings.post(
+        self._post(
             "午班停止掛號開始時間", self.ui.timeEdit_period21.time().toString("hh:mm")
         )
-        self.system_settings.post(
+        self._post(
             "午班停止掛號結束時間", self.ui.timeEdit_period22.time().toString("hh:mm")
         )
-        self.system_settings.post(
+        self._post(
             "晚班停止掛號開始時間", self.ui.timeEdit_period31.time().toString("hh:mm")
         )
-        self.system_settings.post(
+        self._post(
             "晚班停止掛號結束時間", self.ui.timeEdit_period32.time().toString("hh:mm")
         )
 
-    def _save_start_no(self):
+    # 取得畫面上的指定診別起始號
+    def _get_start_no_dict(self):
         keyword = "指定診別起始號"
-        self.database.exec_sql(
-            f'DELETE FROM system_settings WHERE Field LIKE "{keyword}-%"'
-        )
-
-        row_count = self.ui.tableWidget_start_no.rowCount()
-        if row_count <= 0:
-            return
 
         start_no_dict = {}
-        for row_no in range(row_count):
-            room = self.ui.tableWidget_start_no.item(row_no, 0).text()
-            field_name = f"{keyword}-{room}"
+        for row in self._get_table_rows(self.ui.tableWidget_start_no, 4):
+            start_no = {
+                "早班": number_utils.get_integer(row[1]),
+                "午班": number_utils.get_integer(row[2]),
+                "晚班": number_utils.get_integer(row[3]),
+            }
+            start_no_dict[f"{keyword}-{row[0]}"] = json.dumps(
+                start_no, separators=(",", ":")
+            )
 
-            start_no_1 = self.ui.tableWidget_start_no.item(row_no, 1).text()
-            start_no_2 = self.ui.tableWidget_start_no.item(row_no, 2).text()
-            start_no_3 = self.ui.tableWidget_start_no.item(row_no, 3).text()
-            start_no_dict["早班"] = int(start_no_1)
-            start_no_dict["午班"] = int(start_no_2)
-            start_no_dict["晚班"] = int(start_no_3)
-            start_no_json = json.dumps(start_no_dict, separators=(",", ":"))
+        return start_no_dict
 
-            self.system_settings.post(field_name, start_no_json)
+    # 只寫入有變動的診別
+    def _save_start_no(self):
+        start_no_dict = self._get_start_no_dict()
+
+        for field_name in self._original_start_no:
+            if field_name not in start_no_dict:
+                sql = """
+                    DELETE FROM system_settings
+                    WHERE
+                        StationNo = 0 AND
+                        Field = %s
+                """
+                self.database.exec_sql(sql, (field_name,))
+
+        for field_name, start_no_json in start_no_dict.items():
+            if start_no_json != self._original_start_no.get(field_name):
+                self.system_settings.post(field_name, start_no_json)
+
+    # 取得表格內容
+    @staticmethod
+    def _get_table_rows(table_widget, col_count):
+        rows = []
+        for row_no in range(table_widget.rowCount()):
+            items = [table_widget.item(row_no, col_no) for col_no in range(col_count)]
+            rows.append([item.text() if item is not None else "" for item in items])
+
+        return rows
 
     def _save_bulletin(self):
-        self.database.exec_sql("DELETE FROM bulletin")
-
-        row_count = self.ui.tableWidget_bulletin.rowCount()
-        if row_count <= 0:
+        rows = self._get_table_rows(self.ui.tableWidget_bulletin, 2)
+        if rows == self._original_bulletin:
             return
 
-        fields = ["Title", "Content"]
-        for row_no in range(row_count):
-            title = self.ui.tableWidget_bulletin.item(row_no, 0).text()
-            content = self.ui.tableWidget_bulletin.item(row_no, 1).text()
+        # 沒有標題的公告不會顯示在畫面上, 不可一起刪除
+        self.database.exec_sql(
+            "DELETE FROM bulletin WHERE Title IS NOT NULL AND LENGTH(Title) > 0"
+        )
 
-            self.database.insert_record("bulletin", fields, [title, content])
+        fields = ["Title", "Content"]
+        for row in rows:
+            self.database.insert_record("bulletin", fields, row)
 
     def _save_notice(self):
+        rows = self._get_table_rows(self.ui.tableWidget_notice, 1)
+        if rows == self._original_notice:
+            return
+
         self.database.exec_sql(
             'DELETE FROM case_extension WHERE ExtensionType = "網站注意事項"'
         )
 
-        row_count = self.ui.tableWidget_notice.rowCount()
-        if row_count <= 0:
-            return
-
         fields = ["CaseKey", "ExtensionType", "Content"]
-        for row_no in range(row_count):
-            content = self.ui.tableWidget_notice.item(row_no, 0).text()
-
+        for row in rows:
             self.database.insert_record(
-                "case_extension", fields, [0, "網站注意事項", content]
+                "case_extension", fields, [0, "網站注意事項", row[0]]
             )
 
     # 寫入掛號設定
@@ -2164,8 +2186,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
             ["複選", "單選"],
             "自購藥銷售人員",
         )
-        self.system_settings.post("首次警告次數", self.ui.spinBox_diag_count.value())
-        self.system_settings.post("針傷警告次數", self.ui.spinBox_treat_count.value())
+        self._post("首次警告次數", self.ui.spinBox_diag_count.value())
+        self._post("針傷警告次數", self.ui.spinBox_treat_count.value())
         self._save_radio_button(
             [
                 self.ui.radioButton_deposit_date1,
@@ -2217,21 +2239,12 @@ class DialogSystemSettings(QtWidgets.QDialog):
         )
         self._save_check_box(self.ui.checkBox_set_room_zero, "掛號醫師不在醫師班表")
 
-        self._save_bulletin()
-        self._save_notice()
-
     # 看診設定
     def _save_doctor_settings(self):
-        self.system_settings.post("診療室", self.ui.spinBox_room.value())
-        self.system_settings.post(
-            "過去病歷一頁筆數", self.ui.spinBox_count_per_page.value()
-        )
-        self.system_settings.post(
-            "病歷版面", self.ui.comboBox_medical_record_page.currentText()
-        )
-        self.system_settings.post(
-            "病名版面", self.ui.comboBox_disease_layout.currentText()
-        )
+        self._post("診療室", self.ui.spinBox_room.value())
+        self._post("過去病歷一頁筆數", self.ui.spinBox_count_per_page.value())
+        self._post("病歷版面", self.ui.comboBox_medical_record_page.currentText())
+        self._post("病名版面", self.ui.comboBox_disease_layout.currentText())
         self._save_check_box(self.ui.checkBox_copy_past, "自動顯示過去病歷")
         self._save_check_box(
             self.ui.checkBox_only_symptom, "過去病歷診察資料只顯示主訴"
@@ -2244,7 +2257,6 @@ class DialogSystemSettings(QtWidgets.QDialog):
             self.ui.checkBox_copy_ins_past_medicine, "預設拷貝健保針傷科處方用藥"
         )
         self._save_check_box(self.ui.checkBox_copy_remark, "預設拷貝備註")
-        self._save_check_box(self.ui.checkBox_round, "折扣四捨五入")
         self._save_check_box(self.ui.checkBox_show_massage, "過去病歷顯示民俗調理")
         self._save_check_box(self.ui.checkBox_show_massager, "過去病歷顯示推拿師父")
         self._save_check_box(self.ui.checkBox_auto_cashier, "自動完成批價作業")
@@ -2314,18 +2326,12 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(
             self.ui.checkBox_symptom_auto_complete, "輸入主訴資料自動補全"
         )
-        self.system_settings.post(
-            "病名詞庫預設類別", self.ui.comboBox_disease_group.currentText()
-        )
-        self.system_settings.post(
-            "預設就醫類別", self.ui.comboBox_default_treat_type.currentText()
-        )
+        self._post("病名詞庫預設類別", self.ui.comboBox_disease_group.currentText())
+        self._post("預設就醫類別", self.ui.comboBox_default_treat_type.currentText())
 
-        self.system_settings.post("給藥包數", self.ui.spinBox_packages.value())
-        self.system_settings.post("給藥天數", self.ui.spinBox_days.value())
-        self.system_settings.post(
-            "用藥指示", self.ui.comboBox_instruction.currentText()
-        )
+        self._post("給藥包數", self.ui.spinBox_packages.value())
+        self._post("給藥天數", self.ui.spinBox_days.value())
+        self._post("用藥指示", self.ui.comboBox_instruction.currentText())
         self._save_check_box(self.ui.checkBox_doctor_treat, "醫師親自處置")
         self._save_check_box(self.ui.checkBox_massager_fee, "自動帶出民俗調理費")
         self._save_check_box(self.ui.checkBox_first_massage_fee, "療程首次民俗調理費")
@@ -2410,173 +2416,117 @@ class DialogSystemSettings(QtWidgets.QDialog):
             "病歷查詢檢視方式",
         )
 
-        self.system_settings.post("舌診1", self.ui.lineEdit_tongue1.text())
-        self.system_settings.post("舌診2", self.ui.lineEdit_tongue2.text())
-        self.system_settings.post("舌診3", self.ui.lineEdit_tongue3.text())
-        self.system_settings.post("舌診4", self.ui.lineEdit_tongue4.text())
-        self.system_settings.post("舌診5", self.ui.lineEdit_tongue5.text())
+        self._post("舌診1", self.ui.lineEdit_tongue1.text())
+        self._post("舌診2", self.ui.lineEdit_tongue2.text())
+        self._post("舌診3", self.ui.lineEdit_tongue3.text())
+        self._post("舌診4", self.ui.lineEdit_tongue4.text())
+        self._post("舌診5", self.ui.lineEdit_tongue5.text())
 
-        self.system_settings.post("脈象1", self.ui.lineEdit_pulse1.text())
-        self.system_settings.post("脈象2", self.ui.lineEdit_pulse2.text())
-        self.system_settings.post("脈象3", self.ui.lineEdit_pulse3.text())
-        self.system_settings.post("脈象4", self.ui.lineEdit_pulse4.text())
-        self.system_settings.post("脈象5", self.ui.lineEdit_pulse5.text())
-        self.system_settings.post("脈象6", self.ui.lineEdit_pulse6.text())
-        self.system_settings.post("脈象7", self.ui.lineEdit_pulse7.text())
-        self.system_settings.post("脈象8", self.ui.lineEdit_pulse8.text())
-        self.system_settings.post("脈象9", self.ui.lineEdit_pulse9.text())
-        self.system_settings.post("脈象10", self.ui.lineEdit_pulse10.text())
+        self._post("脈象1", self.ui.lineEdit_pulse1.text())
+        self._post("脈象2", self.ui.lineEdit_pulse2.text())
+        self._post("脈象3", self.ui.lineEdit_pulse3.text())
+        self._post("脈象4", self.ui.lineEdit_pulse4.text())
+        self._post("脈象5", self.ui.lineEdit_pulse5.text())
+        self._post("脈象6", self.ui.lineEdit_pulse6.text())
+        self._post("脈象7", self.ui.lineEdit_pulse7.text())
+        self._post("脈象8", self.ui.lineEdit_pulse8.text())
+        self._post("脈象9", self.ui.lineEdit_pulse9.text())
+        self._post("脈象10", self.ui.lineEdit_pulse10.text())
 
     def _save_printer_settings(self):
-        self.system_settings.post(
-            "列印門診掛號單", self.ui.comboBox_regist_print_mode.currentText()
-        )
-        self.system_settings.post(
+        self._post("列印門診掛號單", self.ui.comboBox_regist_print_mode.currentText())
+        self._post(
             "列印預約掛號單", self.ui.comboBox_reservation_print_mode.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "列印健保處方箋", self.ui.comboBox_ins_prescript_print_mode.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "列印自費處方箋", self.ui.comboBox_self_prescript_print_mode.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "列印健保醫療收據", self.ui.comboBox_ins_receipt_print_mode.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "列印自費醫療收據", self.ui.comboBox_self_receipt_print_mode.currentText()
         )
-        self.system_settings.post(
-            "列印藥袋", self.ui.comboBox_bag_print_mode.currentText()
-        )
-        self.system_settings.post(
-            "列印民俗調理單", self.ui.comboBox_massage_print_mode.currentText()
-        )
-        self.system_settings.post(
-            "列印其他收據", self.ui.comboBox_misc_print_mode.currentText()
-        )
-        self.system_settings.post(
-            "列印其他收據2", self.ui.comboBox_misc2_print_mode.currentText()
-        )
-        self.system_settings.post(
-            "列印其他收據3", self.ui.comboBox_misc3_print_mode.currentText()
-        )
+        self._post("列印藥袋", self.ui.comboBox_bag_print_mode.currentText())
+        self._post("列印民俗調理單", self.ui.comboBox_massage_print_mode.currentText())
+        self._post("列印其他收據", self.ui.comboBox_misc_print_mode.currentText())
+        self._post("列印其他收據2", self.ui.comboBox_misc2_print_mode.currentText())
+        self._post("列印其他收據3", self.ui.comboBox_misc3_print_mode.currentText())
 
-        self.system_settings.post(
-            "門診掛號單格式", self.ui.comboBox_regist_form.currentText()
-        )
-        self.system_settings.post(
-            "預約掛號單格式", self.ui.comboBox_reservation_form.currentText()
-        )
-        self.system_settings.post(
-            "健保處方箋格式", self.ui.comboBox_ins_prescript_form.currentText()
-        )
-        self.system_settings.post(
-            "自費處方箋格式", self.ui.comboBox_self_prescript_form.currentText()
-        )
-        self.system_settings.post(
-            "健保醫療收據格式", self.ui.comboBox_ins_receipt_form.currentText()
-        )
-        self.system_settings.post(
-            "自費醫療收據格式", self.ui.comboBox_self_receipt_form.currentText()
-        )
-        self.system_settings.post("藥袋格式", self.ui.comboBox_bag_form.currentText())
-        self.system_settings.post(
-            "民俗調理單格式", self.ui.comboBox_massage_form.currentText()
-        )
-        self.system_settings.post(
-            "其他收據格式", self.ui.comboBox_misc_form.currentText()
-        )
-        self.system_settings.post(
-            "其他收據2格式", self.ui.comboBox_misc2_form.currentText()
-        )
-        self.system_settings.post(
-            "其他收據3格式", self.ui.comboBox_misc3_form.currentText()
-        )
+        self._post("門診掛號單格式", self.ui.comboBox_regist_form.currentText())
+        self._post("預約掛號單格式", self.ui.comboBox_reservation_form.currentText())
+        self._post("健保處方箋格式", self.ui.comboBox_ins_prescript_form.currentText())
+        self._post("自費處方箋格式", self.ui.comboBox_self_prescript_form.currentText())
+        self._post("健保醫療收據格式", self.ui.comboBox_ins_receipt_form.currentText())
+        self._post("自費醫療收據格式", self.ui.comboBox_self_receipt_form.currentText())
+        self._post("藥袋格式", self.ui.comboBox_bag_form.currentText())
+        self._post("民俗調理單格式", self.ui.comboBox_massage_form.currentText())
+        self._post("其他收據格式", self.ui.comboBox_misc_form.currentText())
+        self._post("其他收據2格式", self.ui.comboBox_misc2_form.currentText())
+        self._post("其他收據3格式", self.ui.comboBox_misc3_form.currentText())
 
-        self.system_settings.post(
-            "門診掛號單印表機", self.ui.comboBox_regist_printer.currentText()
-        )
-        self.system_settings.post(
+        self._post("門診掛號單印表機", self.ui.comboBox_regist_printer.currentText())
+        self._post(
             "預約掛號單印表機", self.ui.comboBox_reservation_printer.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "健保處方箋印表機", self.ui.comboBox_ins_prescript_printer.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "自費處方箋印表機", self.ui.comboBox_self_prescript_printer.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "健保醫療收據印表機", self.ui.comboBox_ins_receipt_printer.currentText()
         )
-        self.system_settings.post(
+        self._post(
             "自費醫療收據印表機", self.ui.comboBox_self_receipt_printer.currentText()
         )
-        self.system_settings.post(
-            "藥袋印表機", self.ui.comboBox_bag_printer.currentText()
-        )
-        self.system_settings.post(
-            "民俗調理單印表機", self.ui.comboBox_massage_printer.currentText()
-        )
-        self.system_settings.post(
-            "民俗調理單印表機2", self.ui.comboBox_massage_printer2.currentText()
-        )
-        self.system_settings.post(
-            "其他收據印表機", self.ui.comboBox_misc_printer.currentText()
-        )
-        self.system_settings.post(
-            "其他收據2印表機", self.ui.comboBox_misc2_printer.currentText()
-        )
-        self.system_settings.post(
-            "其他收據3印表機", self.ui.comboBox_misc3_printer.currentText()
-        )
+        self._post("藥袋印表機", self.ui.comboBox_bag_printer.currentText())
+        self._post("民俗調理單印表機", self.ui.comboBox_massage_printer.currentText())
+        self._post("民俗調理單印表機2", self.ui.comboBox_massage_printer2.currentText())
+        self._post("其他收據印表機", self.ui.comboBox_misc_printer.currentText())
+        self._post("其他收據2印表機", self.ui.comboBox_misc2_printer.currentText())
+        self._post("其他收據3印表機", self.ui.comboBox_misc3_printer.currentText())
 
-        self.system_settings.post(
-            "列印報表", self.ui.comboBox_report_print_mode.currentText()
-        )
-        self.system_settings.post(
-            "報表印表機", self.ui.comboBox_report_printer.currentText()
-        )
-        self.system_settings.post(
+        self._post("列印報表", self.ui.comboBox_report_print_mode.currentText())
+        self._post("報表印表機", self.ui.comboBox_report_printer.currentText())
+        self._post(
             "報表印表機紙張大小",
             self.ui.comboBox_report_printer_paper_size.currentText(),
         )
 
-        self.system_settings.post(
+        self._post(
             "醫療費用證明書抬頭", self.ui.lineEdit_certificate_payment_title.text()
         )
-        self.system_settings.post(
-            "民俗調理項目名稱", self.ui.lineEdit_folk_massage_name.text()
-        )
-        self.system_settings.post(
-            "民俗調理收據抬頭", self.ui.lineEdit_folk_massage_title.text()
-        )
-        self.system_settings.post(
+        self._post("民俗調理項目名稱", self.ui.lineEdit_folk_massage_name.text())
+        self._post("民俗調理收據抬頭", self.ui.lineEdit_folk_massage_title.text())
+        self._post(
             "醫療費用證明自費藥費欄位名稱",
             self.ui.lineEdit_medicine_fee_field_name.text(),
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用證明自費處置欄位名稱", self.ui.lineEdit_treat_fee_field_name.text()
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用證明其他費用欄位名稱", self.ui.lineEdit_misc_fee_field_name.text()
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用證明自費金額欄位名稱", self.ui.lineEdit_total_fee_field_name.text()
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用自付明細自費金額欄位名稱",
             self.ui.lineEdit_total_fee_field_name2.text(),
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用收據自訂報稅備註", self.ui.plainTextEdit_tax_remark.toPlainText()
         )
 
-        self.system_settings.post("自訂適應症", self.ui.lineEdit_indication.text())
-        self.system_settings.post("列印預設字體", self.ui.lineEdit_print_font.text())
-        self.system_settings.post(
-            "自訂院所名稱", self.ui.lineEdit_custom_clinic_name.text()
-        )
+        self._post("自訂適應症", self.ui.lineEdit_indication.text())
+        self._post("列印預設字體", self.ui.lineEdit_print_font.text())
+        self._post("自訂院所名稱", self.ui.lineEdit_custom_clinic_name.text())
 
         # self._save_check_box(self.ui.checkBox_print_total_dosage, '列印藥品總量')  # TODO
         # self._save_check_box(self.ui.checkBox_print_daily_dosage, '列印藥品日量')  # TODO
@@ -2643,23 +2593,19 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(
             self.ui.groupBox_ins_receipt_size, "自訂健保醫療收據尺寸邊界"
         )
-        self.system_settings.post(
-            "健保醫療收據寬度", self.ui.doubleSpinBox_ins_receipt_width.value()
-        )
-        self.system_settings.post(
-            "健保醫療收據長度", self.ui.doubleSpinBox_ins_receipt_length.value()
-        )
-        self.system_settings.post(
+        self._post("健保醫療收據寬度", self.ui.doubleSpinBox_ins_receipt_width.value())
+        self._post("健保醫療收據長度", self.ui.doubleSpinBox_ins_receipt_length.value())
+        self._post(
             "健保醫療收據尺寸單位", self.ui.comboBox_ins_receipt_size_unit.currentText()
         )
 
-        self.system_settings.post(
+        self._post(
             "健保醫療收據左邊界", self.ui.doubleSpinBox_ins_receipt_left_margin.value()
         )
-        self.system_settings.post(
+        self._post(
             "健保醫療收據上邊界", self.ui.doubleSpinBox_ins_receipt_top_margin.value()
         )
-        self.system_settings.post(
+        self._post(
             "健保醫療收據邊界單位",
             self.ui.comboBox_ins_receipt_margin_unit.currentText(),
         )
@@ -2667,33 +2613,29 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(
             self.ui.groupBox_self_receipt_size, "自訂自費醫療收據尺寸邊界"
         )
-        self.system_settings.post(
-            "自費醫療收據寬度", self.ui.doubleSpinBox_self_receipt_width.value()
-        )
-        self.system_settings.post(
+        self._post("自費醫療收據寬度", self.ui.doubleSpinBox_self_receipt_width.value())
+        self._post(
             "自費醫療收據長度", self.ui.doubleSpinBox_self_receipt_length.value()
         )
-        self.system_settings.post(
+        self._post(
             "自費醫療收據尺寸單位",
             self.ui.comboBox_self_receipt_size_unit.currentText(),
         )
 
-        self.system_settings.post(
+        self._post(
             "自費醫療收據左邊界", self.ui.doubleSpinBox_self_receipt_left_margin.value()
         )
-        self.system_settings.post(
+        self._post(
             "自費醫療收據上邊界", self.ui.doubleSpinBox_self_receipt_top_margin.value()
         )
-        self.system_settings.post(
+        self._post(
             "自費醫療收據邊界單位",
             self.ui.comboBox_self_receipt_margin_unit.currentText(),
         )
 
-        self.system_settings.post("列印主訴字數", self.ui.spinBox_symptom_count.value())
-        self.system_settings.post(
-            "列印處方字數", self.ui.spinBox_medicine_character_count.value()
-        )
-        self.system_settings.post("列印收據空白行", self.ui.spinBox_blank_line.value())
+        self._post("列印主訴字數", self.ui.spinBox_symptom_count.value())
+        self._post("列印處方字數", self.ui.spinBox_medicine_character_count.value())
+        self._post("列印收據空白行", self.ui.spinBox_blank_line.value())
 
         self._save_check_box(self.ui.checkBox_agreement, "自費同意書自費1金額")
         self._save_radio_button(
@@ -2735,10 +2677,10 @@ class DialogSystemSettings(QtWidgets.QDialog):
             self.ui.checkBox_print_no_dosage_receipt, "自費加印無劑量收據"
         )
 
-        self.system_settings.post(
+        self._post(
             "費用收據處方欄字體大小", self.ui.spinBox_prescript_font_size.value()
         )
-        self.system_settings.post(
+        self._post(
             "醫療費用證明預設金額", self.ui.spinBox_certificate_diag_default_fee.value()
         )
 
@@ -2746,9 +2688,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(self.ui.checkBox_use_webcam, "使用webcam讀取虛擬健保卡")
         self._save_check_box(self.ui.checkBox_use_reader, "使用讀卡機")
         self._save_check_box(self.ui.checkBox_run_csfsim, "自動開啟雲端安全模組主控台")
-        self.system_settings.post(
-            "健保卡讀卡機連接埠", self.ui.spinBox_ic_reader_port.value()
-        )
+        self._post("健保卡讀卡機連接埠", self.ui.spinBox_ic_reader_port.value())
         self._save_radio_button(
             [
                 self.ui.radioButton_smart_card_reader,
@@ -2783,53 +2723,32 @@ class DialogSystemSettings(QtWidgets.QDialog):
             self.ui.checkBox_vhc_card_operation, "虛擬健保卡統一在掛號作業"
         )
         self._save_check_box(self.ui.checkBox_cshis_test_ip, "使用測試環境")
-        self.system_settings.post("SAMID", self.ui.lineEdit_sam_id.text())
+        self._post("SAMID", self.ui.lineEdit_sam_id.text())
 
     def _save_misc(self):
-        self.system_settings.post("工作站編號", str(self.ui.spinBox_station_no.value()))
-        self.system_settings.post("工作站位置", self.ui.lineEdit_position.text())
-        self.system_settings.post("外觀主題", self.ui.comboBox_theme.currentText())
-        self.system_settings.post("外觀顏色", self.ui.comboBox_color.currentText())
-        self.system_settings.post(
-            "電子病歷交換檔輸出路徑", self.ui.lineEdit_emr_path.text()
-        )
-        self.system_settings.post("資料路徑", self.ui.lineEdit_clinic_dir.text())
-        self.system_settings.post(
-            "異地備份路徑", self.ui.lineEdit_external_backup_dir.text()
-        )
-        self.system_settings.post(
-            "伺服器物理備份路徑", self.ui.lineEdit_database_physical_dir.text()
-        )
-        self.system_settings.post(
-            "伺服器資料來源", self.ui.lineEdit_database_dir.text()
-        )
-        self.system_settings.post("影像檔路徑", self.ui.lineEdit_image_path.text())
-        self.system_settings.post(
-            "電子處方箋路徑", self.ui.lineEdit_electronic_prescript_path.text()
-        )
-        self.system_settings.post(
-            "掛號機錢箱路徑", self.ui.lineEdit_cashier_machine_path.text()
-        )
-        self.system_settings.post(
-            "血壓計路徑", self.ui.lineEdit_blood_measure_path.text()
-        )
-        self.system_settings.post(
-            "叫號燈連接埠", self.ui.comboBox_led_port.currentText()
-        )
-        self.system_settings.post("叫號燈ip", self.ui.lineEdit_led_ip.text())
-        self.system_settings.post("叫號燈port", self.ui.lineEdit_led_port.text())
+        self._post("工作站位置", self.ui.lineEdit_position.text())
+        self._post("外觀主題", self.ui.comboBox_theme.currentText())
+        self._post("外觀顏色", self.ui.comboBox_color.currentText())
+        self._post("電子病歷交換檔輸出路徑", self.ui.lineEdit_emr_path.text())
+        self._post("資料路徑", self.ui.lineEdit_clinic_dir.text())
+        self._post("異地備份路徑", self.ui.lineEdit_external_backup_dir.text())
+        self._post("伺服器物理備份路徑", self.ui.lineEdit_database_physical_dir.text())
+        self._post("伺服器資料來源", self.ui.lineEdit_database_dir.text())
+        self._post("影像檔路徑", self.ui.lineEdit_image_path.text())
+        self._post("電子處方箋路徑", self.ui.lineEdit_electronic_prescript_path.text())
+        self._post("掛號機錢箱路徑", self.ui.lineEdit_cashier_machine_path.text())
+        self._post("血壓計路徑", self.ui.lineEdit_blood_measure_path.text())
+        self._post("叫號燈連接埠", self.ui.comboBox_led_port.currentText())
+        self._post("叫號燈ip", self.ui.lineEdit_led_ip.text())
+        self._post("叫號燈port", self.ui.lineEdit_led_port.text())
         self._save_check_box(self.ui.checkBox_ring_bell, "叫號燈響鈴")
 
-        self.system_settings.post("叫號燈ip2", self.ui.lineEdit_led_ip2.text())
-        self.system_settings.post("叫號燈port2", self.ui.lineEdit_led_port2.text())
+        self._post("叫號燈ip2", self.ui.lineEdit_led_ip2.text())
+        self._post("叫號燈port2", self.ui.lineEdit_led_port2.text())
         self._save_check_box(self.ui.checkBox_ring_bell2, "叫號燈響鈴2")
 
-        self.system_settings.post(
-            "電子秤連接埠", self.ui.comboBox_scale_port.currentText()
-        )
-        self.system_settings.post(
-            "電子秤測重時間", self.ui.doubleSpinBox_scale_time.value()
-        )
+        self._post("電子秤連接埠", self.ui.comboBox_scale_port.currentText())
+        self._post("電子秤測重時間", self.ui.doubleSpinBox_scale_time.value())
 
         self._save_check_box(self.ui.checkBox_side_bar, "顯示側邊欄")
         self._save_check_box(self.ui.checkBox_font_weight, "粗體字")
@@ -2838,7 +2757,6 @@ class DialogSystemSettings(QtWidgets.QDialog):
         )
         self._save_check_box(self.ui.checkBox_self_emr, "匯出電子病歷包含自費病歷")
         self._save_check_box(self.ui.checkBox_use_docker, "使用docker")
-        self._save_font_size()
         self._save_radio_button(
             [self.ui.radioButton_single_instance, self.ui.radioButton_multi_instance],
             ["獨立執行", "多個執行"],
@@ -2859,14 +2777,8 @@ class DialogSystemSettings(QtWidgets.QDialog):
             self.ui.checkBox_sync_in_price, "輸入進貨資料同步更新藥品進價"
         )  # 2024.01.31 仲明堂
 
-        self.system_settings.post(
-            "封存資料庫名稱", self.ui.lineEdit_archive_database_name.text()
-        )
-        self.system_settings.post(
-            "自訂叫號格式", self.ui.lineEdit_voice_call_format.text()
-        )
-
-        self._save_font_weight()
+        self._post("封存資料庫名稱", self.ui.lineEdit_archive_database_name.text())
+        self._post("自訂叫號格式", self.ui.lineEdit_voice_call_format.text())
 
     def _save_font_size(self):
         css_file = os.path.join(
@@ -3026,14 +2938,34 @@ class DialogSystemSettings(QtWidgets.QDialog):
         else:
             check_box.setChecked(False)
 
-    # 讀取 check_box 的資料
+    # 讀取 combo_box 的資料
+    def _set_combo_text(self, combo_box, field):
+        value = string_utils.xstr(self.system_settings.field(field))
+        if value != "" and combo_box.findText(value) < 0:
+            # 選單沒有原本的值 (例如印表機離線), 加入選單以免存檔後遺失
+            combo_box.addItem(value)
+
+        combo_box.setCurrentText(value)
+
+    # 讀取 date_edit 的資料
     def _set_date_edit(self, date_edit, field):
-        date = self.system_settings.field(field)
-        if date is None:
+        value = string_utils.xstr(self.system_settings.field(field))
+        try:
+            year, month, day = value.split("-")
+            date = QtCore.QDate(int(year), int(month), int(day))
+        except ValueError:
+            date = QtCore.QDate()
+
+        if date.isValid():
+            self._default_dates.pop(field, None)
+            date_edit.setDate(date)
             return
 
-        year, month, day = date.split("-")
-        date_edit.setDate(QtCore.QDate(int(year), int(month), int(day)))
+        # 尚未設定或格式錯誤: 顯示預設值, 沒有更改就不會存檔
+        if field not in self._default_dates:
+            self._default_dates[field] = date_edit.date()
+
+        date_edit.setDate(self._default_dates[field])
 
     # 讀取 radio_button
     def _set_radio_button(self, radio_buttons, values, field):
@@ -3046,14 +2978,14 @@ class DialogSystemSettings(QtWidgets.QDialog):
     # 寫入 check_box 的資料
     def _save_check_box(self, check_box, field):
         if check_box.isChecked():
-            self.system_settings.post(field, "Y")
+            self._post(field, "Y")
         else:
-            self.system_settings.post(field, "N")
+            self._post(field, "N")
 
     # 寫入 date_edit 的資料
     def _save_date_edit(self, date_edit, field):
         date = date_edit.date().toString("yyyy-MM-dd")
-        self.system_settings.post(field, date)
+        self._post(field, date)
 
     # 寫入 radio_button
     def _save_radio_button(self, radio_buttons, values, field):
@@ -3063,22 +2995,26 @@ class DialogSystemSettings(QtWidgets.QDialog):
                 select_value = value
                 break
 
-        self.system_settings.post(field, select_value)
+        self._post(field, select_value)
 
     # OK
     def button_accepted(self):
-        self._save_settings()
-        del self.system_settings
+        try:
+            self._save_settings()
+        except Exception:
+            logging.exception("儲存系統設定失敗")
+            system_utils.show_message_box(
+                QtWidgets.QMessageBox.Critical,
+                "存檔失敗",
+                '<font size="5" color="red"><b>系統設定沒有全部儲存.</b></font>',
+                "請檢查資料庫連線, 再按一次確定.",
+            )
+            return
 
-    # Cancel
-    def button_rejected(self):
-        del self.system_settings
+        self.accept()
 
-    # 更改工作站編號
+    # 更改工作站編號: 不切換設定物件, 避免覆蓋新編號工作站的設定, 重新啟動後生效
     def spin_button_value_changed(self):
-        self.system_settings = class_utils.get_system_settings(
-            self.database, self.parent.config_file, self.ui.spinBox_station_no.value()
-        )
         self.ui.spinBox_station_no.setFocus()
 
     def _detect_com_port(self):
@@ -3237,9 +3173,11 @@ class DialogSystemSettings(QtWidgets.QDialog):
         """
         self.database.exec_sql(sql)
 
-        self.ui.tableWidget_station_list.removeRow(
-            self.ui.tableWidget_station_list.currentRow()
-        )
+        for row_no in range(self.ui.tableWidget_station_list.rowCount()):
+            item = self.ui.tableWidget_station_list.item(row_no, 0)
+            if item is not None and item.text() == station_no:
+                self.ui.tableWidget_station_list.removeRow(row_no)
+                break
 
     def _get_system_settings_value(self, station_no, field_name):
         sql = f'''
@@ -3311,6 +3249,9 @@ class DialogSystemSettings(QtWidgets.QDialog):
 
     def _edit_start_no(self):
         row_no = self.ui.tableWidget_start_no.currentRow()
+        if row_no < 0:
+            return
+
         room = self.ui.tableWidget_start_no.item(row_no, 0).text()
         start_no_1 = self.ui.tableWidget_start_no.item(row_no, 1).text()
         start_no_2 = self.ui.tableWidget_start_no.item(row_no, 2).text()
@@ -3387,7 +3328,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         dialog.deleteLater()
 
     def _edit_web_bulletin(self):
-        if self.ui.tableWidget_bulletin.rowCount() <= 0:
+        if self.ui.tableWidget_bulletin.currentRow() < 0:
             return
 
         title = self.ui.tableWidget_bulletin.item(
@@ -3411,6 +3352,9 @@ class DialogSystemSettings(QtWidgets.QDialog):
         dialog.deleteLater()
 
     def _remove_web_bulletin(self):
+        if self.ui.tableWidget_bulletin.currentRow() < 0:
+            return
+
         msg_box = dialog_utils.get_message_box(
             "刪除公告",
             QtWidgets.QMessageBox.Warning,
@@ -3463,7 +3407,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.tableWidget_notice.setItem(row_no, 0, QtWidgets.QTableWidgetItem(text))
 
     def _edit_notice(self):
-        if self.ui.tableWidget_notice.rowCount() <= 0:
+        if self.ui.tableWidget_notice.currentRow() < 0:
             return
 
         row_no = self.ui.tableWidget_notice.currentRow()
@@ -3482,7 +3426,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self.ui.tableWidget_notice.setItem(row_no, 0, QtWidgets.QTableWidgetItem(text))
 
     def _remove_notice(self):
-        if self.ui.tableWidget_notice.rowCount() <= 0:
+        if self.ui.tableWidget_notice.currentRow() < 0:
             return
 
         msg_box = dialog_utils.get_message_box(

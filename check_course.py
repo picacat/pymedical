@@ -33,6 +33,7 @@ class CheckCourse(QtWidgets.QMainWindow):
         self.errors = 0
         self.rows = None
         self._regist_type = {}
+        self._first_course_dict = {}
 
         self._set_ui()
         self._set_signal()
@@ -147,12 +148,14 @@ class CheckCourse(QtWidgets.QMainWindow):
             string_utils.xstr(r["CaseKey"]): string_utils.xstr(r["RegistType"])
             for r in self.rows
         }
+        self._set_first_course_dict()
 
         # self.ui.tableWidget_errors.setRowCount(0)
         # for row in self.rows:
         #     self._insert_record(row)
 
         tw = self.ui.tableWidget_errors
+        was_sorting = tw.isSortingEnabled()
         tw.setUpdatesEnabled(False)
         tw.setSortingEnabled(False)
         try:
@@ -162,15 +165,18 @@ class CheckCourse(QtWidgets.QMainWindow):
 
             self._remove_useless_record()
             self._set_last_month_color()
+
+            # 2026-12 檢查是比對上下列, 必須在恢復排序之前執行.
+            # setSortingEnabled(True) 會立刻依目前的排序欄重排, 打亂病患與日期順序
+            self._check_course()
         finally:
-            tw.setSortingEnabled(True)
+            tw.setSortingEnabled(was_sorting)
             tw.setUpdatesEnabled(True)
 
         # self._remove_useless_record()
         # self._set_last_month_color()
         self.ui.tableWidget_errors.setAlternatingRowColors(True)
 
-        self._check_course()
         if self.errors <= 0:
             self.ui.toolButton_find_error.setEnabled(False)
         else:
@@ -277,56 +283,111 @@ class CheckCourse(QtWidgets.QMainWindow):
             self.errors += 1
             self._set_row_error_message(row_no, 14, error_message)
 
+    # 2026-12 建立首次療程索引: (PatientKey, Card) -> [(日期, 處置), ...]
+    def _set_first_course_dict(self):
+        self._first_course_dict = {}
+        for row in self.rows:
+            if number_utils.get_integer(row["Continuance"]) != 1:
+                continue
+
+            key = (string_utils.xstr(row["PatientKey"]), string_utils.xstr(row["Card"]))
+            case_date = row["CaseDate"]
+            self._first_course_dict.setdefault(key, []).append(
+                (
+                    datetime.date(case_date.year, case_date.month, case_date.day),
+                    string_utils.xstr(row["Treatment"]),
+                )
+            )
+
+    # 2026-12 取得首次的處置: 30天內, 同卡序, Continuance = 1 (與病歷登錄的規則相同)
+    # 查無首次回傳 None
+    def _get_first_course_treatment(self, patient_key, card, case_date):
+        case_date = datetime.datetime.strptime(case_date, "%Y-%m-%d").date()
+        start_date = case_date - datetime.timedelta(days=30)
+
+        first_courses = [
+            first_course
+            for first_course in self._first_course_dict.get((patient_key, card), [])
+            if start_date <= first_course[0] < case_date
+        ]
+        if len(first_courses) > 0:
+            return max(first_courses, key=lambda x: x[0])[1]
+
+        # 不在已讀取的範圍內 (例如 3/1 往前30天是 1/30, 但只讀到 2/1), 再查資料庫
+        sql = """
+            SELECT Treatment FROM cases
+            WHERE
+                PatientKey = %s AND
+                Card = %s AND
+                Continuance = 1 AND
+                CaseDate >= %s AND
+                CaseDate < %s
+            ORDER BY CaseDate DESC
+            LIMIT 1
+        """
+        params = (patient_key, card, str(start_date), str(case_date))
+        rows = self.database.select_record(sql, params)
+        if len(rows) <= 0:
+            return None
+
+        return string_utils.xstr(rows[0]["Treatment"])
+
+    # 針灸複雜度等級: 0=無針灸/一般針灸/電針, 1=中度, 2=高度
+    @staticmethod
+    def _get_acupuncture_level(treatment):
+        if any(x in treatment for x in ["高度複雜性針灸", "高度針灸", "高針"]):
+            return 2
+
+        if any(x in treatment for x in ["中度複雜性針灸", "中度針灸", "中針"]):
+            return 1
+
+        return 0
+
+    # 2026-12 重新改寫: 療程2-6次的複雜度與「首次」比較 (原本是與上一筆比較)
+    # 1. 傷科只能做一般傷科
+    # 2. 首次為單純複雜性傷科: 只能做一般針灸, 電針, 一般傷科
+    # 3. 針灸複雜度不可高於首次
     def _check_complicated_treat_level(self, row_no):
         course = number_utils.get_integer(
             self.ui.tableWidget_errors.item(row_no, 7).text()
         )
-        if course == 1:
+        if course <= 1:
             return
 
+        case_date = self.ui.tableWidget_errors.item(row_no, 1).text()
         patient_key = self.ui.tableWidget_errors.item(row_no, 3).text()
-        previous_patient_key = self.ui.tableWidget_errors.item(row_no - 1, 3)
-        if previous_patient_key is None or previous_patient_key.text() != patient_key:
-            return
-
         card = self.ui.tableWidget_errors.item(row_no, 6).text()
-        previous_card = self.ui.tableWidget_errors.item(row_no - 1, 6).text()
-        if card != previous_card:
-            return
-
-        current_treat = string_utils.xstr(
-            self.ui.tableWidget_errors.item(row_no, 10).text()
-        )
-        previous_treat = string_utils.xstr(
-            self.ui.tableWidget_errors.item(row_no - 1, 10).text()
-        )
+        treatment = self.ui.tableWidget_errors.item(row_no, 10).text()
+        level = self._get_acupuncture_level(treatment)
 
         error_message = []
         if (
-            previous_treat
-            in nhi_utils.GENERAL_ACUPUNCTURE_TREAT + nhi_utils.GENERAL_MASSAGE_TREAT
-        ):
-            if current_treat in nhi_utils.COMPLICATED_ACUPUNCTURE_TREAT:
-                error_message.append("針傷複雜度不可高於上次")
-        elif (
-            previous_treat
-            in nhi_utils.MODERATE_COMPLICATED_ACUPUNCTURE_LIST
-            + nhi_utils.MODERATE_COMPLICATED_MASSAGE_TREAT
-        ):
-            if (
-                current_treat
-                in nhi_utils.HIGHLY_COMPLICATED_ACUPUNCTURE_LIST
-                + nhi_utils.HIGHLY_COMPLICATED_MASSAGE_TREAT
-            ):
-                error_message.append("針傷複雜度不可高於上次")
-
-        if (
-            current_treat
+            treatment
             in nhi_utils.MODERATE_COMPLICATED_MASSAGE_TREAT
             + nhi_utils.HIGHLY_COMPLICATED_MASSAGE_TREAT
-            and course >= 2
+            or "中度複雜性傷科" in treatment
+            or "高度複雜性傷科" in treatment
         ):
             error_message.append("療程2-6次不能執行中度或高度複雜性傷科")
+
+        is_dislocate = "脫臼" in treatment or "骨折" in treatment
+        if level > 0 or is_dislocate:
+            first_treatment = self._get_first_course_treatment(
+                patient_key, card, case_date
+            )
+            if first_treatment in [None, ""]:
+                if level > 0:
+                    error_message.append("查無30日內首次處置, 請人工確認針灸複雜度")
+            elif (
+                first_treatment
+                in nhi_utils.MODERATE_COMPLICATED_MASSAGE_TREAT
+                + nhi_utils.HIGHLY_COMPLICATED_MASSAGE_TREAT
+            ):
+                error_message.append(
+                    f"首次為{first_treatment}, 療程2-6次只能做一般針灸/電針/一般傷科"
+                )
+            elif level > self._get_acupuncture_level(first_treatment):
+                error_message.append(f"針灸複雜度不可高於首次({first_treatment})")
 
         if len(error_message) > 0:
             self.errors += 1
@@ -549,14 +610,13 @@ class CheckCourse(QtWidgets.QMainWindow):
             self._check_no_first_course(row_no)  # 療程未見首次
             self._check_last_course_not_full(row_no)  # 30日內療程未滿6次
             self._check_previous_course(row_no)  # 上次療程
-            self._check_complicated_treat_level(row_no)  # 療程複雜度
+            self._check_complicated_treat_level(row_no)  # 療程複雜度不可超過首次
             self._check_course_over_30days(row_no)  # 療程超過30日
             self._check_pres_days_over_28days(row_no)  # 療程開藥超過28日
             self._check_null_value(row_no)  # 檢查必填欄位庫白
             self._check_same_course(row_no)  # 同療程檢查
             self._check_course_treat(row_no)  # 同療程檢查
             self._check_highly_massage_duration(row_no)  # 高傷是符合時間
-            self._check_highly_massage_course(row_no)  # 高傷療程2-6次不能執行複雜性針灸
 
             progress_dialog.setValue(row_no)
 
@@ -564,6 +624,11 @@ class CheckCourse(QtWidgets.QMainWindow):
         progress_dialog.deleteLater()
 
     def _set_row_error_message(self, row_no, col_no, error_message):
+        # 2026-12 同一列可能有多項錯誤, 改為累加 (原本後面的檢查會蓋掉前面的訊息)
+        item = self.ui.tableWidget_errors.item(row_no, col_no)
+        if item is not None and item.text() not in ["", "!"]:
+            error_message = [item.text(), *error_message]
+
         self.ui.tableWidget_errors.setItem(
             row_no, col_no, QtWidgets.QTableWidgetItem(", ".join(error_message))
         )
@@ -794,41 +859,6 @@ class CheckCourse(QtWidgets.QMainWindow):
             error_message.append(
                 f"已在{last_highly_complicated_massage_date}執行過高度複雜性傷科, 請更改治療方式"
             )
-
-        if len(error_message) > 0:
-            self.errors += 1
-            self._set_row_error_message(row_no, 14, error_message)
-
-    def _check_highly_massage_course(self, row_no):
-        current_treat = string_utils.xstr(
-            self.ui.tableWidget_errors.item(row_no, 10).text()
-        )
-        if (
-            current_treat
-            in nhi_utils.GENERAL_ACUPUNCTURE_TREAT + nhi_utils.GENERAL_MASSAGE_TREAT
-        ):  # 一般針灸 or 一般傷科
-            return True
-
-        course = number_utils.get_integer(
-            self.ui.tableWidget_errors.item(row_no, 7).text()
-        )
-        if course <= 1:  # 療程2-6次才檢查
-            return True
-
-        patient_key = self.ui.tableWidget_errors.item(row_no, 3).text()
-        card = self.ui.tableWidget_errors.item(row_no, 6).text()
-
-        first_treat = nhi_utils.get_first_course_treat(
-            self.ui.tableWidget_errors,
-            row_no,
-            patient_key,
-            card,
-            course,
-        )
-
-        error_message = []
-        if first_treat in nhi_utils.HIGHLY_COMPLICATED_MASSAGE_TREAT:
-            error_message.append("高度傷科療程2-6次不能執行複雜性針傷")
 
         if len(error_message) > 0:
             self.errors += 1
