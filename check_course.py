@@ -16,6 +16,14 @@ from libs import (
     ui_utils,
 )
 
+# 整合醫療照護費(A91)每月申報次數檢查 2026-12-25
+# 次數的算法與存檔前檢查 (MedicalRecordCheck._check_integrate_care) 相同, 修改時兩邊都要改
+INTEGRATE_CARE_EXTEND_TYPE = (
+    "整合醫療照護"  # caseextend.ExtendType, Content = "Y" 為有申報
+)
+INTEGRATE_CARE_MONTH_LIMIT = 2  # 同一院所每位患者每月上限
+INTEGRATE_CARE_LIMIT_START_MONTH = (2026, 12)  # 此月份之前不檢查 (年, 月)
+
 
 # 療程檢查 2018.01.31
 class CheckCourse(QtWidgets.QMainWindow):
@@ -169,6 +177,9 @@ class CheckCourse(QtWidgets.QMainWindow):
             # 2026-12 檢查是比對上下列, 必須在恢復排序之前執行.
             # setSortingEnabled(True) 會立刻依目前的排序欄重排, 打亂病患與日期順序
             self._check_course()
+
+            # 可能會在表格最後加入沒有療程的病歷, 必須在比對上下列的檢查之後執行
+            self._check_integrate_care()
         finally:
             tw.setSortingEnabled(was_sorting)
             tw.setUpdatesEnabled(True)
@@ -622,6 +633,77 @@ class CheckCourse(QtWidgets.QMainWindow):
 
         progress_dialog.setValue(row_count)
         progress_dialog.deleteLater()
+
+    # 2026-12-25 整合醫療照護費: 同一病患當月超過2次, 從第3次開始顯示錯誤
+    def _check_integrate_care(self):
+        if (self.apply_year, self.apply_month) < INTEGRATE_CARE_LIMIT_START_MONTH:
+            return
+
+        patient_rows = {}
+        for row in self._read_integrate_care_rows():
+            patient_rows.setdefault(row["PatientKey"], []).append(row)
+
+        over_limit_list = [
+            rows
+            for rows in patient_rows.values()
+            if len(rows) > INTEGRATE_CARE_MONTH_LIMIT
+        ]
+        if len(over_limit_list) <= 0:
+            return
+
+        row_no_dict = {
+            self.ui.tableWidget_errors.item(row_no, 0).text(): row_no
+            for row_no in range(self.ui.tableWidget_errors.rowCount())
+        }
+        for rows in over_limit_list:
+            case_dates = "、".join(row["CaseDate"].strftime("%m-%d") for row in rows)
+            error_message = (
+                f"整合醫療照護費每月最多{INTEGRATE_CARE_MONTH_LIMIT}次, "
+                f"本月已有{len(rows)}次({case_dates})"
+            )
+            for row in rows[INTEGRATE_CARE_MONTH_LIMIT:]:
+                row_no = row_no_dict.get(string_utils.xstr(row["CaseKey"]))
+                if row_no is None:  # 不在療程名單內 (例如內科), 加在表格最後
+                    row_no = self.ui.tableWidget_errors.rowCount()
+                    self._insert_record(row)
+
+                self.errors += 1
+                self._set_row_error_message(row_no, 14, [error_message])
+
+    # 讀取當月所有申報整合醫療照護費的健保病歷 (不申報的不算)
+    # 不限療程, 所以不能只用 self.rows 計算
+    def _read_integrate_care_rows(self):
+        start_date = date_utils.get_start_date_by_year_month(
+            self.apply_year, self.apply_month
+        )
+        end_date = date_utils.get_end_date_by_year_month(
+            self.apply_year, self.apply_month
+        )
+        sql = f"""
+            SELECT
+                CaseKey, CaseDate,
+                Period, PatientKey, Name, Share, Card, Continuance,
+                DiseaseCode1, DiseaseName1, Treatment, Doctor,
+                AcupunctureFee, MassageFee, DislocateFee,
+                RegistType,
+                (SELECT d.Days FROM dosage d
+                  WHERE d.CaseKey = cases.CaseKey AND d.MedicineSet = 1
+                  LIMIT 1) AS PresDays
+            FROM cases
+            WHERE
+                (CaseDate BETWEEN "{start_date}" AND "{end_date}") AND
+                (cases.InsType = "健保") AND
+                (IFNULL(cases.ApplyType, "") != "不申報") AND
+                EXISTS (
+                    SELECT 1 FROM caseextend
+                    WHERE
+                        caseextend.CaseKey = cases.CaseKey AND
+                        caseextend.ExtendType = "{INTEGRATE_CARE_EXTEND_TYPE}" AND
+                        caseextend.Content = "Y"
+                )
+            ORDER BY PatientKey, CaseDate, CaseKey
+        """
+        return self.database.select_record(sql)
 
     def _set_row_error_message(self, row_no, col_no, error_message):
         # 2026-12 同一列可能有多項錯誤, 改為累加 (原本後面的檢查會蓋掉前面的訊息)

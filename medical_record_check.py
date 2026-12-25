@@ -20,6 +20,14 @@ from libs import (
     system_utils,
 )
 
+# 整合醫療照護費(A91)申報次數上限 2026-12-25 (原每月5次, 每年60次)
+INTEGRATE_CARE_EXTEND_TYPE = (
+    "整合醫療照護"  # caseextend.ExtendType, Content = "Y" 為有申報
+)
+INTEGRATE_CARE_MONTH_LIMIT = 2  # 同一院所每位患者每月上限
+INTEGRATE_CARE_YEAR_LIMIT = 24  # 同一院所每位患者每年(1月-12月)上限
+INTEGRATE_CARE_LIMIT_START_DATE = datetime.date(2026, 12, 25)  # 此日之前的病歷不檢查
+
 
 # 存檔前檢查 2018.03.20
 class MedicalRecordCheck(QtWidgets.QDialog):
@@ -3567,6 +3575,8 @@ class MedicalRecordCheck(QtWidgets.QDialog):
         ):  # 29類針傷專案不在此現 2024-03-25
             error_message.append("一般疾病需開藥8天(含)以上")
 
+        error_message.extend(self._get_integrate_care_limit_errors())
+
         if len(error_message) > 0:
             system_utils.show_message_box(
                 QMessageBox.Critical,
@@ -3585,6 +3595,67 @@ class MedicalRecordCheck(QtWidgets.QDialog):
             check_ok = False
 
         return check_ok
+
+    # 整合醫療照護費申報次數: 每月最多2次, 每年最多24次
+    def _get_integrate_care_limit_errors(self):
+        error_message = []
+
+        case_date = self.medical_record["CaseDate"].date()
+        if case_date < INTEGRATE_CARE_LIMIT_START_DATE:
+            return error_message
+
+        try:
+            apply_type = string_utils.xstr(self.medical_record["ApplyType"])
+        except Exception:
+            apply_type = ""
+
+        if apply_type == "不申報":  # 本次不申報, 不受次數限制
+            return error_message
+
+        # 不含本次, 但包含同年度日期在本次之後的病歷 (補登或修改舊病歷時才不會漏算)
+        date_list = self._get_integrate_care_date_list(case_date.year)
+        month_count = len([x for x in date_list if x.month == case_date.month])
+        year_count = len(date_list)
+
+        if month_count >= INTEGRATE_CARE_MONTH_LIMIT:
+            month_dates = "、".join(
+                str(x) for x in date_list if x.month == case_date.month
+            )
+            error_message.append(
+                f"整合醫療照護費每位患者每月最多申報{INTEGRATE_CARE_MONTH_LIMIT}次, "
+                f"{case_date.month}月已有{month_count}次 ({month_dates}), 本次不可再申報"
+            )
+        if year_count >= INTEGRATE_CARE_YEAR_LIMIT:
+            error_message.append(
+                f"整合醫療照護費每位患者每年最多申報{INTEGRATE_CARE_YEAR_LIMIT}次, "
+                f"{case_date.year}年已有{year_count}次, 本次不可再申報"
+            )
+
+        return error_message
+
+    # 取得病患該年度其他病歷申報整合醫療照護費的日期 (不申報的病歷不算)
+    def _get_integrate_care_date_list(self, year):
+        case_key = self.medical_record["CaseKey"]
+        patient_key = self.medical_record["PatientKey"]
+
+        # 同一筆病歷只算一次
+        sql = f"""
+            SELECT DISTINCT cases.CaseKey, cases.CaseDate FROM cases
+                INNER JOIN caseextend ON caseextend.CaseKey = cases.CaseKey
+            WHERE
+                cases.CaseKey != {case_key} AND
+                cases.PatientKey = {patient_key} AND
+                cases.CaseDate >= "{year}-01-01 00:00:00" AND
+                cases.CaseDate < "{year + 1}-01-01 00:00:00" AND
+                cases.InsType = "健保" AND
+                IFNULL(cases.ApplyType, "") != "不申報" AND
+                caseextend.ExtendType = "{INTEGRATE_CARE_EXTEND_TYPE}" AND
+                caseextend.Content = "Y"
+            ORDER BY cases.CaseDate
+        """
+        rows = self.database.select_record(sql)
+
+        return [row["CaseDate"].date() for row in rows]
 
     @staticmethod
     def _join_error_message(error_message):
