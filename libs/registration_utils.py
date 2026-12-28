@@ -442,8 +442,11 @@ def get_reg_no(database, system_settings, room, doctor, period=None, reserve_key
         if reg_no not in reg_no_rows:
             break
 
-        if system_settings.field("現場掛號給號模式") == "連續號":
+        site_no_mode = system_settings.field("現場掛號給號模式")
+        if site_no_mode == "連續號":
             last_reg_no += 1
+        elif site_no_mode == "預約班表":
+            last_reg_no = reg_no  # 從已使用的號碼往下找，不可加 2，否則會跳號
         else:
             last_reg_no += 2
 
@@ -536,35 +539,33 @@ def get_reg_no_by_mode(database, system_settings, period, room, doctor, reg_no):
         if doctor is not None:
             doctor_condition = f'AND Doctor = "{doctor}"'
 
-        weekday_condition = f'AND Weekday = "{weekday_name}"'
-
         reg_no += 1
 
+        # 只有今天完全沒有設班表時，才改查不分星期的班表。
+        # 不可用「reg_no 以後查無資料」判斷，否則號碼超過今天班表後，
+        # 會誤用其他天的班表而跳號（例如 11 號之後跳到 13 號）。
         sql = f"""
-            SELECT * FROM reservation_table
+            SELECT ReserveNo FROM reservation_table
             WHERE
-                ReserveNo >= {reg_no}
+                Weekday = "{weekday_name}"
                 {period_condition}
                 {doctor_condition}
-                {weekday_condition}
-            ORDER BY ReserveNo
         """
         rows = database.select_record(sql)
         if not rows:
             sql = f"""
-                SELECT * FROM reservation_table
+                SELECT ReserveNo FROM reservation_table
                 WHERE
-                    ReserveNo >= {reg_no}
+                    ReserveNo > 0
                     {period_condition}
                     {doctor_condition}
-                ORDER BY ReserveNo
             """
             rows = database.select_record(sql)
 
-        for row in rows:
-            if reg_no != row["ReserveNo"]:
-                break
+        # 不分星期時同一號碼會重複出現，用 set 去除重複
+        reserve_no_set = {number_utils.get_integer(row["ReserveNo"]) for row in rows}
 
+        while reg_no in reserve_no_set:
             if system_settings.field("釋出預約號") == "Y":
                 if check_release_reserve_no(
                     database, room, period, doctor, reg_no
