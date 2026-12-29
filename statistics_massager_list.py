@@ -105,12 +105,7 @@ class StatisticsMassagerList(QtWidgets.QMainWindow):
             )
 
         massage_fee_condition = ""
-        if self.system_settings.field("院所名稱") in ["耀康中醫診所"]:
-            if ins_type == "自費":
-                massage_fee_condition = " AND SMassageFee > 50"
-            else:
-                massage_fee_condition = " AND SMassageFee = 50"
-        elif self.system_settings.field("院所名稱") in ["永錡中醫診所"]:
+        if self.system_settings.field("院所名稱") in ["耀康中醫診所", "永錡中醫診所"]:
             if ins_type == "自費":
                 massage_fee_condition = " AND SMassageFee > 100"
             else:
