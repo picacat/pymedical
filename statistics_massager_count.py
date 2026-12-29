@@ -260,7 +260,7 @@ class StatisticsMassagerCount(QtWidgets.QMainWindow):
         patient_key = row["PatientKey"]
 
         if self.system_settings.field("院所名稱") in ["耀康中醫診所"]:
-            if massage_fee == 50:
+            if massage_fee <= 100:
                 col_no = 1
             else:
                 col_no = 2
