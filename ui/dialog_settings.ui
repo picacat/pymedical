@@ -977,7 +977,7 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>932</width>
+              <width>1301</width>
               <height>847</height>
              </rect>
             </property>
@@ -1756,8 +1756,8 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>638</width>
-              <height>724</height>
+              <width>1322</width>
+              <height>792</height>
              </rect>
             </property>
             <layout class="QVBoxLayout" name="verticalLayout_64">
@@ -2230,9 +2230,9 @@
             <property name="geometry">
              <rect>
               <x>0</x>
-              <y>0</y>
-              <width>977</width>
-              <height>1298</height>
+              <y>-506</y>
+              <width>1301</width>
+              <height>1329</height>
              </rect>
             </property>
             <layout class="QVBoxLayout" name="verticalLayout_65">
@@ -2838,6 +2838,13 @@
                    </widget>
                   </item>
                   <item>
+                   <widget class="QCheckBox" name="checkBox_no_seq_number">
+                    <property name="text">
+                     <string>不要顯示預約號碼</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
                    <widget class="QCheckBox" name="checkBox_no_waiting_count">
                     <property name="text">
                      <string>看診進度不要顯示候診人數</string>
@@ -3142,7 +3149,7 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>685</width>
+              <width>1301</width>
               <height>982</height>
              </rect>
             </property>
@@ -3948,7 +3955,7 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>881</width>
+              <width>1301</width>
               <height>1478</height>
              </rect>
             </property>
@@ -5356,7 +5363,7 @@
             <property name="geometry">
              <rect>
               <x>0</x>
-              <y>-1075</y>
+              <y>0</y>
               <width>1301</width>
               <height>2422</height>
              </rect>
@@ -7289,7 +7296,7 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>508</width>
+              <width>1301</width>
               <height>883</height>
              </rect>
             </property>
@@ -7599,7 +7606,7 @@
              <rect>
               <x>0</x>
               <y>0</y>
-              <width>988</width>
+              <width>1301</width>
               <height>1450</height>
              </rect>
             </property>

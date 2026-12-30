@@ -884,6 +884,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._set_check_box(
             self.ui.checkBox_no_waiting_progress, "網路預約不顯示看診進度"
         )
+        self._set_check_box(self.ui.checkBox_no_seq_number, "網路預約不顯示預約號")
         self._set_check_box(self.ui.checkBox_no_waiting_count, "網路預約不顯示候診人數")
         self._set_check_box(self.ui.checkBox_show_progress, "顯示候診一覽表")
         self._set_check_box(self.ui.checkBox_no_first_reservation, "不開放初診網路預約")
@@ -2053,6 +2054,7 @@ class DialogSystemSettings(QtWidgets.QDialog):
         self._save_check_box(
             self.ui.checkBox_no_waiting_progress, "網路預約不顯示看診進度"
         )
+        self._save_check_box(self.ui.checkBox_no_seq_number, "網路預約不顯示預約號")
         self._save_check_box(
             self.ui.checkBox_no_waiting_count, "網路預約不顯示候診人數"
         )
