@@ -22,6 +22,13 @@ ORPHAN_CHECK_TABLES = [
     "insappeal",
 ]
 
+# 新版 MariaDB（explicit_defaults_for_timestamp=ON）建表時，只寫 timestamp
+# 會變成 NULL DEFAULT NULL，不會自動填入時間。
+# 只加入「記錄新增時間」的欄位；記錄最後修改時間的欄位不適用。
+TIMESTAMP_DEFAULT_FIELDS = [
+    ("event_log", "TimeStamp"),
+]
+
 
 # 系統設定 2018.03.19
 class CheckDatabase(QtWidgets.QDialog):
@@ -50,6 +57,7 @@ class CheckDatabase(QtWidgets.QDialog):
     def check_database(self):
         self._drop_wrong_tables()
         self._alter_table()
+        self._check_timestamp_defaults()
         self._correct_records()
         self._check_additional_records()
         update_utils.update_database(self.parent, self.database)
@@ -966,13 +974,13 @@ class CheckDatabase(QtWidgets.QDialog):
                     "stockinitems",
                     "change",
                     ["UnitPrice", "UnitPrice"],
-                    "decimal(10, 2)",
+                    "decimal(10,2)",
                 ),
                 self.database.check_field_exists(
-                    "stockinitems", "change", ["Amount", "Amount"], "decimal(10, 2)"
+                    "stockinitems", "change", ["Amount", "Amount"], "decimal(10,2)"
                 ),
                 self.database.check_field_exists(
-                    "stockin", "change", ["Amount", "Amount"], "decimal(10, 2)"
+                    "stockin", "change", ["Amount", "Amount"], "decimal(10,2)"
                 ),
                 self.database.check_field_exists(
                     "backup_records", "modify", "JSON", "MEDIUMTEXT"
@@ -1039,7 +1047,10 @@ class CheckDatabase(QtWidgets.QDialog):
                     "hosts", "add", "Function", "varchar(100) AFTER HISVersion"
                 ),
                 self.database.check_field_exists(
-                    "presextend", "add", "TimeStamp", "TIMESTAMP AFTER Content"
+                    "presextend",
+                    "add",
+                    "TimeStamp",
+                    "TIMESTAMP NULL DEFAULT current_timestamp() AFTER Content",
                 ),
                 self.database.check_field_exists(
                     "temporary_schedule",
@@ -1510,3 +1521,54 @@ class CheckDatabase(QtWidgets.QDialog):
                 self._write_update_log(f"orphan table {name} check failed: {e}")
 
         return dropped
+
+    def _check_timestamp_defaults(self):
+        """補上 timestamp 欄位遺失的 DEFAULT current_timestamp()."""
+        for name, field in TIMESTAMP_DEFAULT_FIELDS:
+            try:
+                table_name = self._find_table_name(name)
+                if table_name is None:
+                    continue
+                if not self._timestamp_default_missing(table_name, field):
+                    continue
+
+                # 先改預設值再補舊資料，避免中間又寫入新的 NULL
+                self.database._exec_ddl_with_lock_retry(
+                    f"ALTER TABLE `{table_name}` MODIFY `{field}` "
+                    "timestamp NULL DEFAULT current_timestamp()",
+                    f"修正 {table_name}.{field} 的預設值",
+                )
+                self._write_update_log(f"{table_name}.{field} default fixed")
+
+                if name == "event_log":
+                    self._fill_event_log_timestamp(table_name)
+            except Exception as e:
+                print(f"修正 {name}.{field} 失敗：{e}")
+                self._write_update_log(
+                    f"{name}.{field} default fix failed: {type(e).__name__}"
+                )
+
+    def _timestamp_default_missing(self, table_name, field):
+        sql = """
+            SELECT COLUMN_DEFAULT AS default_value
+            FROM information_schema.COLUMNS
+            WHERE
+                TABLE_SCHEMA = DATABASE() AND
+                TABLE_NAME = %s AND
+                COLUMN_NAME = %s
+        """
+        rows = self.database.select_record(sql, (table_name, field))
+        if not rows:
+            return False
+        # 沒有預設值時，依版本可能回傳 None 或字串 "NULL"
+        return "current_timestamp" not in str(rows[0]["default_value"]).lower()
+
+    def _fill_event_log_timestamp(self, table_name):
+        """從 Log 文字補回 NULL 的時間."""
+        pattern = "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"
+        self.database.exec_sql(
+            f"UPDATE `{table_name}` "
+            "SET `TimeStamp` = REGEXP_SUBSTR(Log, %s) "
+            "WHERE `TimeStamp` IS NULL AND Log REGEXP %s",
+            (pattern, pattern),
+        )

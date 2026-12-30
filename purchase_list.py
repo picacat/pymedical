@@ -7,9 +7,12 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QFileDialog, QMessageBox, QPushButton
 
 from libs import (
+    case_utils,
     class_utils,
+    date_utils,
     dialog_utils,
     export_utils,
+    log_utils,
     number_utils,
     personnel_utils,
     printer_utils,
@@ -26,7 +29,7 @@ class PurchaseList(QtWidgets.QMainWindow):
 
     # 初始化
     def __init__(self, parent=None, *args):
-        super(PurchaseList, self).__init__(parent)
+        super().__init__(parent)
         self.parent = parent
         self.database = args[0]
         self.system_settings = args[1]
@@ -322,6 +325,9 @@ class PurchaseList(QtWidgets.QMainWindow):
             return
 
         name = self.table_widget_purchase_list.field_value(4)
+        items = self.table_widget_purchase_list.field_value(5)
+        total_fee = self.table_widget_purchase_list.field_value(8)
+
         msg_box = QMessageBox()
         msg_box.setIcon(QMessageBox.Warning)
         msg_box.setWindowTitle("刪除購藥資料")
@@ -337,9 +343,30 @@ class PurchaseList(QtWidgets.QMainWindow):
         if not delete_record:
             return
 
+        if self.user_name == "超級使用者":
+            pass
+        elif not system_utils.verify_confirm_code():
+            return False
+
         case_key = self.table_widget_purchase_list.field_value(0)
         if case_key is None:
             return
+
+        case_utils.backup_medical_record(
+            self.database,
+            case_key,
+            self.user_name,
+            datetime.datetime.now(),
+        )  # 備份資料
+
+        log = f"{name}的購買記錄於{date_utils.now_to_str()}被刪除, 購買內容: {items}, 總金額: {total_fee}"
+        log_utils.write_event_log(
+            self.database,
+            self.system_settings.field("使用者"),
+            "資料刪除",
+            self.program_name,
+            log,
+        )
 
         if self.system_settings.field("調整庫存量") == "即時調整":
             stock_utils.restore_prescript_quantity(self.database, case_key)
