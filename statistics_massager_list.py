@@ -4,6 +4,7 @@ from PyQt5 import QtChart, QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from libs import (
+    charge_utils,
     class_utils,
     export_utils,
     number_utils,
@@ -27,6 +28,10 @@ class StatisticsMassagerList(QtWidgets.QMainWindow):
         self.massager = args[5]
         self.only_traditional_massage = args[6]
         self.ui = None
+
+        self.ins_massage_fee = charge_utils.get_ins_traditional_health_care_fee(
+            self.database
+        )
 
         self._set_ui()
         self._set_signal()
@@ -105,11 +110,13 @@ class StatisticsMassagerList(QtWidgets.QMainWindow):
             )
 
         massage_fee_condition = ""
-        if self.system_settings.field("院所名稱") in ["耀康中醫診所", "永錡中醫診所"]:
+        if self.ins_massage_fee is not None and self.ins_massage_fee > 0:
             if ins_type == "自費":
-                massage_fee_condition = " AND SMassageFee > 100"
+                massage_fee_condition = f" AND SMassageFee > {self.ins_massage_fee}"
             else:
-                massage_fee_condition = " AND SMassageFee > 0 AND SMassageFee <= 100"
+                massage_fee_condition = (
+                    f" AND SMassageFee > 0 AND SMassageFee <= {self.ins_massage_fee}"
+                )
 
         sql = f'''
             SELECT
@@ -341,7 +348,7 @@ class StatisticsMassagerList(QtWidgets.QMainWindow):
 
         self.parent.parent.open_medical_record(case_key)
 
-    # 匯出Excel 耀康
+    # 匯出Excel
     def _export_to_excel(self):
         options = QFileDialog.Options()
         excel_file_name, _ = QFileDialog.getSaveFileName(
@@ -365,7 +372,7 @@ class StatisticsMassagerList(QtWidgets.QMainWindow):
             "Microsoft Excel 格式.",
         )
 
-    # 匯出健保 Excel 耀康
+    # 匯出健保 Excel
     def _export_to_ins_excel(self):
         options = QFileDialog.Options()
         excel_file_name, _ = QFileDialog.getSaveFileName(

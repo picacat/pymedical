@@ -33,6 +33,9 @@ class KioskRegistration(QtWidgets.QMainWindow):
         self.ic_card = args[2]
         self.case_key = None
         self.patient_key = None
+        self.treat_type = "內科"
+        self.card = None
+        self.course = None
         self.ui = None
         self.clinic_name = self.system_settings.field("院所名稱")
 
@@ -292,6 +295,8 @@ class KioskRegistration(QtWidgets.QMainWindow):
             if not self._write_ic_card():  # 健保才要讀取健保卡
                 print("write card failed")
                 return
+        else:  # 2026.12.30 自費不續療程, 也不可沿用上一位病患的就醫類別
+            self.treat_type, self.card, self.course = "內科", "免卡", None
 
         self._save_files(reserve_row, ins_type)
         self._send_broadcast_data(reserve_row)
@@ -543,19 +548,20 @@ class KioskRegistration(QtWidgets.QMainWindow):
         ]
         case_key = self.database.insert_record("cases", fields, data)
 
-        identification = case_utils.extract_security_xml(security, "就醫識別碼")
-        registered_date = date_utils.west_datetime_to_nhi_datetime(
-            case_utils.extract_security_xml(security, "寫卡時間")
-        )
-        case_utils.clear_case_extend(self.database, case_key, "原就醫識別碼")
-        case_utils.set_case_extend(
-            self.database, case_key, "原就醫識別碼", identification
-        )
+        if security is not None:  # 2026.12.30 自費沒有寫卡, 無就醫識別碼及寫卡時間
+            identification = case_utils.extract_security_xml(security, "就醫識別碼")
+            registered_date = date_utils.west_datetime_to_nhi_datetime(
+                case_utils.extract_security_xml(security, "寫卡時間")
+            )
+            case_utils.clear_case_extend(self.database, case_key, "原就醫識別碼")
+            case_utils.set_case_extend(
+                self.database, case_key, "原就醫識別碼", identification
+            )
 
-        case_utils.clear_case_extend(self.database, case_key, "實際就醫日期")
-        case_utils.set_case_extend(
-            self.database, case_key, "實際就醫日期", registered_date
-        )
+            case_utils.clear_case_extend(self.database, case_key, "實際就醫日期")
+            case_utils.set_case_extend(
+                self.database, case_key, "實際就醫日期", registered_date
+            )
 
         try:
             ic_card_type = self.ic_card.ic_card_type

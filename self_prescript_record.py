@@ -2648,7 +2648,7 @@ class SelfPrescriptRecord(QtWidgets.QMainWindow):
             if not single_item:
                 if dosage_mode == "次劑量" or (
                     by_package == "Y" and unit in ["顆", "錠"]
-                ):  # 2025-02-27 耀康
+                ):  # 2025-02-27
                     subtotal *= packages
 
             self_total_fee += subtotal

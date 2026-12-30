@@ -6,6 +6,7 @@ from PyQt5 import QtChart, QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from libs import (
+    charge_utils,
     class_utils,
     export_utils,
     number_utils,
@@ -31,6 +32,9 @@ class StatisticsMassagerCount(QtWidgets.QMainWindow):
         self.only_traditional_massage = args[7]
         self.ui = None
 
+        self.ins_massage_fee = charge_utils.get_ins_traditional_health_care_fee(
+            self.database
+        )
         self._set_ui()
         self._set_signal()
 
@@ -192,10 +196,7 @@ class StatisticsMassagerCount(QtWidgets.QMainWindow):
         if group_by_massager:
             group_condition = " GROUP BY Massager"
 
-        massage_fee_condition = ""
-        if self.system_settings.field("院所名稱") in ["耀康中醫診所", "永錡中醫診所"]:
-            massage_fee_condition = " AND SMassageFee > 0"
-
+        massage_fee_condition = " AND SMassageFee > 0"
         sql = f'''
             SELECT
                 CaseKey, CaseDate, PatientKey, Period, InsType, TreatType, Continuance, Massager, SMassageFee
@@ -259,8 +260,8 @@ class StatisticsMassagerCount(QtWidgets.QMainWindow):
         massage_fee = number_utils.get_integer(row["SMassageFee"])
         patient_key = row["PatientKey"]
 
-        if self.system_settings.field("院所名稱") in ["耀康中醫診所", "永錡中醫診所"]:
-            if 0 < massage_fee <= 100:
+        if self.ins_massage_fee is not None and self.ins_massage_fee > 0:
+            if 0 < massage_fee <= self.ins_massage_fee:
                 col_no = 1
             else:
                 col_no = 2

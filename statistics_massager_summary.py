@@ -6,6 +6,7 @@ from PyQt5 import QtChart, QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from libs import (
+    charge_utils,
     class_utils,
     export_utils,
     number_utils,
@@ -29,6 +30,10 @@ class StatisticsMassagerSummary(QtWidgets.QMainWindow):
         self.ui = None
 
         self.header = ["推拿日期"]
+
+        self.ins_massage_fee = charge_utils.get_ins_traditional_health_care_fee(
+            self.database
+        )
 
         self._set_ui()
         self._set_signal()
@@ -147,8 +152,8 @@ class StatisticsMassagerSummary(QtWidgets.QMainWindow):
             only_traditional_massage_condition = ' AND TreatType = "民俗調理"'
 
         massage_fee_condition = ""
-        if self.system_settings.field("院所名稱") in ["耀康中醫診所", "永錡中醫診所"]:
-            massage_fee_condition = " AND SMassageFee > 100"
+        if self.ins_massage_fee is not None and self.ins_massage_fee > 0:
+            massage_fee_condition = f" AND SMassageFee > {self.ins_massage_fee}"
 
         sql = f'''
             SELECT
@@ -210,7 +215,7 @@ class StatisticsMassagerSummary(QtWidgets.QMainWindow):
             ins_type = string_utils.xstr(row["InsType"])
             case_date = row["CaseDate"].strftime("%Y-%m-%d")
 
-            if clinic_name in ["耀康中醫診所", "永錡中醫診所"]:
+            if self.ins_massage_fee is not None and self.ins_massage_fee > 0:
                 pass
             elif ins_type == "健保" and self._is_double_rows(case_date, patient_key):
                 continue

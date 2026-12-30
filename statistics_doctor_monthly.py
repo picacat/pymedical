@@ -115,7 +115,7 @@ class StatisticsDoctorMonthly(QtWidgets.QMainWindow):
             self.tab_statistics_doctor_monthly_income, "掛號收費統計"
         )
 
-    # 醫師門診人數月報表統計 - 耀康 2025-01-18
+    # 醫師門診人數月報表統計 - 2025-01-18
     def _add_statistic_doctor_monthly_person_count(self, year, month, doctor):
         self.tab_statistics_doctor_monthly_person_count = (
             module_utils.get_statistics_doctor_monthly_person_count(

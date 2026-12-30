@@ -18,7 +18,7 @@ from libs import (
 )
 
 
-# 醫師月報表人數統計 2025.01.18 耀康中醫
+# 醫師月報表人數統計 2025.01.18
 class StatisticsDoctorMonthlyPersonCount(QtWidgets.QMainWindow):
     # 初始化
     def __init__(self, parent=None, *args):

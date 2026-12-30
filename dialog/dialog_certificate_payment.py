@@ -36,6 +36,9 @@ class DialogCertificatePayment(QtWidgets.QDialog):
         self._set_ui()
         self._set_signal()
 
+        self.ins_massage_fee = charge_utils.get_ins_traditional_health_care_fee(
+            self.database
+        )
         if self.auto_create_list is not None:
             self._auto_create_certificate_payment()
 
@@ -307,10 +310,11 @@ class DialogCertificatePayment(QtWidgets.QDialog):
         check_box.setChecked(True)
 
         if (
-            self.clinic_name in ["耀康中醫診所", "永錡中醫診所"]
+            self.ins_massage_fee is not None
+            and self.ins_massage_fee > 0
             and ins_type == "自費"
             and treat_type == "民俗調理"
-            and total_fee > 100
+            and total_fee > self.ins_massage_fee
         ):
             check_box.setChecked(False)
 

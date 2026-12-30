@@ -988,6 +988,28 @@ def get_traditional_health_care_fee(
     return traditional_health_care_fee
 
 
+# 取得健保民俗條理費
+def get_ins_traditional_health_care_fee(database):
+    traditional_health_care_fee = 0
+
+    sql = """
+        SELECT * FROM charge_settings
+        WHERE
+            ChargeType = "自費" AND
+            ItemName = "民俗調理費" AND
+            InsType = "健保"
+    """
+    try:
+        row = database.select_record(sql)[0]
+    except IndexError:
+        return traditional_health_care_fee
+
+    if len(row) > 0:
+        traditional_health_care_fee = number_utils.get_integer(row["Amount"])
+
+    return traditional_health_care_fee
+
+
 # 取得醫療費用金額
 def get_ins_fee_from_ins_code(database, ins_code, case_date=None):
     ins_fee = 0
