@@ -991,6 +991,7 @@ class CheckDatabase(QtWidgets.QDialog):
                     "Location",
                     "varchar(20) AFTER MedicineName",
                 ),
+                self.database.check_field_exists("event_log", "modify", "Log", "text"),
                 # self.database.check_field_exists('bulletin', 'modify', 'Title', 'MEDIUMTEXT'),
             ]
         else:

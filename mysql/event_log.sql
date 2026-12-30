@@ -16,7 +16,7 @@ CREATE TABLE `event_log` (
   `IP` varchar(20) DEFAULT NULL,
   `LogType` varchar(20) DEFAULT NULL,
   `ProgramName` varchar(20) DEFAULT NULL,
-  `Log` varchar(100) DEFAULT NULL,
+  `Log` text DEFAULT NULL,
   `TimeStamp` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`LogKey`),
   KEY `LogType` (`LogType`,`ProgramName`)
